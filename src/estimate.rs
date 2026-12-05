@@ -73,8 +73,9 @@ pub struct CoresEstimate {
     pub cores: f64,
     pub tier: Tier,
     pub runs: usize,
-    /// Set when `cores` is a cap that recent runs used nearly all of, above
-    /// the mean of the others (or with no others).
+    /// Set when `cores` is the floor set by recent runs that used nearly
+    /// all the cores they were told (one more than the most they were
+    /// told), above the mean of the others (or with no others).
     pub held: Option<u32>,
 }
 
@@ -84,17 +85,24 @@ pub struct CoresEstimate {
 /// counted. None for a job never seen.
 ///
 /// A run told N cores (decision 17) that used at least `cpu_capped_pct` of
-/// them may have been held back by N: it shows the job needs about N or
-/// more, not how much more. Such a run is left out of the mean, and the
-/// largest such N is a floor under it. Otherwise a booking could only hold
-/// or fall: a job told N cannot use more than N, so one run slowed by load
-/// from outside the queue would lower the booking, and every run after it
-/// would be told, and use, no more than that.
+/// them, and no more than N plus `cpu_capped_margin`, may have been held
+/// back by N: it shows the job needs about N or more, not how much more.
+/// Such a run is left out of the mean and sets a floor of N + 1 under it
+/// (the largest such floor wins), so a job held by its cap is told one core
+/// more on its next run and finds its size a core per run; the booking
+/// caps it at the machine's cores. Otherwise a booking could only hold or
+/// fall: a job told N that obeys it cannot use more than N, so one run
+/// slowed by load from outside the queue would lower the booking, and
+/// every run after it would be told, and use, no more than that. A run
+/// that used clearly more than N was not held by it (the tool ignores the
+/// variables it was told) and joins the mean like any other.
 pub fn typical_cores(runs: &[Run], id: &Identity, settings: &Settings) -> Option<CoresEstimate> {
     let capped = |r: &Run| {
-        r.told_cores
-            .zip(r.mean_cores)
-            .is_some_and(|(told, used)| used >= f64::from(told) * settings.cpu_capped_pct / 100.0)
+        r.told_cores.zip(r.mean_cores).is_some_and(|(told, used)| {
+            let told = f64::from(told);
+            used >= told * settings.cpu_capped_pct / 100.0
+                && used <= told + settings.cpu_capped_margin.max(0.0)
+        })
     };
     Tier::ALL.into_iter().find_map(|tier| {
         let found: Vec<&Run> = recent(runs, id, tier, settings, |r| {
@@ -111,7 +119,8 @@ pub fn typical_cores(runs: &[Run], id: &Identity, settings: &Settings) -> Option
             .iter()
             .filter(|r| capped(r))
             .filter_map(|r| r.told_cores)
-            .max();
+            .max()
+            .map(|told| told.saturating_add(1));
         let (cores, held) = match (mean, floor) {
             (Some(mean), Some(floor)) if f64::from(floor) > mean => (f64::from(floor), Some(floor)),
             (Some(mean), _) => (mean, None),

@@ -6,7 +6,7 @@
 //! reading it works from is [`read`], which `PACE_CPU` replaces for tests.
 //!
 //! - *Reserve*: each job books its typical cores (the mean its recent runs
-//!   used, a run held by the cores it was told only setting a floor: see
+//!   used, a run held by the cores it was told setting a floor instead: see
 //!   [`crate::estimate::typical_cores`]), rounded up, at least one and at
 //!   most every core; a job never seen books every core. A waiter starts
 //!   only if its booking fits in the cores the running jobs have not

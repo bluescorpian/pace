@@ -26,7 +26,11 @@ use serde::{Deserialize, Serialize};
 ///
 /// 4: CPU holds starts too, by the `cpu_rule` setting (decision 16), and a
 /// job's typical cores are on its record.
-pub const RULES: u32 = 4;
+///
+/// 5: a booking is at least one core, so a peer whose typical cores are 0
+/// holds one that rules 4 left free; and runs held by the cores they were
+/// told raise typical cores (`estimate::typical_cores`).
+pub const RULES: u32 = 5;
 
 /// A process, identified so that a reused pid is not mistaken for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

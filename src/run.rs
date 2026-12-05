@@ -212,7 +212,7 @@ pub fn describe_cores(estimate: Option<&CoresEstimate>, cores: u32, settings: &S
     let typical = match estimate {
         Some(c) if c.held.is_some() => format!(
             "{:.1}: of {} recent run{} {}, some used nearly all the cores they were told, \
-             so it may need more",
+             so it is given one core more",
             c.cores,
             c.runs,
             if c.runs == 1 { "" } else { "s" },
