@@ -24,8 +24,9 @@ use windows_sys::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows_sys::Win32::System::Threading::{
-    BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentProcessId, INFINITE, OpenProcess,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentProcessId, GetPriorityClass,
+    IDLE_PRIORITY_CLASS, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::core::BOOL;
 
@@ -83,9 +84,18 @@ pub fn resolve(program: &OsStr) -> OsString {
 /// without a priority class flag by one in that class gets it too, so the
 /// whole tree runs below normal (CreateProcess, Process Creation Flags).
 /// Windows has no finer levels to map `nice` onto.
+///
+/// It only ever lowers: when the wrapper already runs below normal or idle,
+/// no flag is passed, and by the same rule the child gets the wrapper's
+/// class rather than being raised from idle to below normal. If the class
+/// cannot be read (GetPriorityClass returns 0), it is left as it is.
 pub fn lower_priority(cmd: &mut Command, _nice: i32) {
     use std::os::windows::process::CommandExt;
-    cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
+    // SAFETY: GetCurrentProcess returns a pseudo handle valid for the call.
+    let own = unsafe { GetPriorityClass(GetCurrentProcess()) };
+    if ![0, BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS].contains(&own) {
+        cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
+    }
 }
 
 pub struct JobState {

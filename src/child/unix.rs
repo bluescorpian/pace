@@ -93,15 +93,52 @@ pub fn resolve(program: &OsStr) -> OsString {
 /// set before exec, while the child has one thread, it holds for the
 /// program and everything it starts, which inherit it (setpriority(2)).
 /// Failing to lower it does not stop the command.
+///
+/// It only ever lowers: a caller already niced above `nice` keeps its value.
+/// setpriority sets the value absolutely, and as root (CAP_SYS_NICE) or with
+/// a RLIMIT_NICE allowance it would raise such a job's priority
+/// (setpriority(2)), which the Transparent constraint forbids. If the
+/// current value cannot be read, it is left as it is.
 pub fn lower_priority(cmd: &mut Command, nice: i32) {
-    // SAFETY: the closure only calls setpriority, a system call that is
-    // async-signal-safe and allocates nothing.
+    // SAFETY: the closure only writes and reads errno and calls getpriority
+    // and setpriority, system calls that are async-signal-safe and allocate
+    // nothing.
     unsafe {
         cmd.pre_exec(move || {
-            libc::setpriority(libc::PRIO_PROCESS, 0, nice);
+            if current_nice().is_some_and(|current| current < nice) {
+                libc::setpriority(libc::PRIO_PROCESS, 0, nice);
+            }
             Ok(())
         });
     }
+}
+
+/// This process's nice value, None if it cannot be read. getpriority can
+/// return -1 as a value, so errno is cleared before the call and read after
+/// it to tell a -1 that is an error (getpriority(2), Linux and Apple alike).
+/// Async-signal-safe: it runs between fork and exec.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn current_nice() -> Option<i32> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use libc::__errno_location as errno;
+    #[cfg(target_vendor = "apple")]
+    use libc::__error as errno;
+    // SAFETY: errno() returns the calling thread's errno, valid to write and
+    // read; getpriority has no memory-safety preconditions.
+    unsafe {
+        *errno() = 0;
+        let value = libc::getpriority(libc::PRIO_PROCESS, 0);
+        (value != -1 || *errno() == 0).then_some(value)
+    }
+}
+
+/// Elsewhere errno is not reached, so a -1 counts as unreadable: the value is
+/// then left as it is rather than risk raising it.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn current_nice() -> Option<i32> {
+    // SAFETY: getpriority has no memory-safety preconditions.
+    let value = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+    (value != -1).then_some(value)
 }
 
 pub struct JobState {

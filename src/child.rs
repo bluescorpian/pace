@@ -95,6 +95,7 @@ pub struct Setup {
     /// Run it at lowered CPU priority (decision 18): on Unix at this nice
     /// value, which its processes inherit; on Windows in the below-normal
     /// priority class, which its children inherit, whatever the value.
+    /// Never raised: a caller already at or below it keeps its own.
     /// None: normal priority.
     pub nice: Option<i32>,
 }
