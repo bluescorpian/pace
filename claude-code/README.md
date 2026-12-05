@@ -88,6 +88,21 @@ Set in `/config`, or under `pluginConfigs.pace.options` in settings:
   run.
 - `binary`: pace's absolute path. Empty: the first `pace` on `PATH`.
 
+## Limitations
+
+Not yet checked in a live interactive session:
+
+- **Esc** may not stop a wrapped command: the mod runs it through a call
+  that takes no abort signal, so pace and the command may keep running,
+  and keep their place in the queue, after you interrupt. `pace status`
+  shows them; stop them there by their process id if needed.
+- **Live output** may not show while a wrapped command runs, and Claude
+  Code may turn it off for every Bash call while the mod is loaded. The
+  output arrives when the command ends.
+- **Moving a long command to the background** (the Bash timeout, or
+  Ctrl+B) may not work for a wrapped command, whose shell task belongs to
+  the mod's inner call rather than the agent's.
+
 ## Turning it off
 
 `PACE=0` in Claude Code's environment (exported before starting it, or in

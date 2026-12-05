@@ -44,18 +44,33 @@ export const register: Register = (on, options) => {
       command = `(cd ${shellQuote(agent.cwd)} && ${command})`
     }
     const { tool: _tool, tool_use_id: id, agentId: _agent, requestMeta: _meta, ...args } = e
+    // An interrupted turn: let the engine handle the call as typed.
+    if (next.signal.aborted) return next(e)
     serving.add(id)
     try {
       return answer(await $.tool.call({ tool: 'Bash', ...args, command }))
     } catch (err) {
-      return { deny: `${$.plugin.name}: the command did not finish: ${String(err)}` }
+      // `$.tool.call` rejects when the call is aborted, which may be after
+      // the command started, and the rejection does not say which: so this is
+      // never treated as "nothing ran".
+      return { deny: mayStillRun(String(err)) }
     } finally {
       serving.delete(id)
     }
   }).catch(($, e, next) =>
     // Before the served run starts, a failure runs the call as typed; after,
     // it is reported, since the command may already have run.
-    serving.has(e.tool_use_id) ? { deny: `${$.plugin.name}: the command did not finish` } : next(e),
+    serving.has(e.tool_use_id) ? { deny: mayStillRun(next.error.message ?? next.error.kind) } : next(e),
+  )
+}
+
+/** The error for a served call that ended without a result: the command may
+ *  still be running under pace, so it must not be run again (decision 28). */
+function mayStillRun(cause: string): string {
+  return (
+    `pace: this command was started under pace and its result was lost (${cause}). ` +
+    'It may still be running or queued: do not run it again. `pace status` lists running and waiting jobs; ' +
+    '`pace history` shows it once it has ended.'
   )
 }
 
