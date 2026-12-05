@@ -10,7 +10,11 @@
   };
 
   outputs =
-    { nixpkgs, rust-overlay, ... }:
+    {
+      self,
+      nixpkgs,
+      rust-overlay,
+    }:
     let
       systems = [
         "x86_64-linux"
@@ -29,14 +33,64 @@
             }
           )
         );
+      # The toolchain, its components and its cross targets come from
+      # rust-toolchain.toml, which CI's rustup reads too.
+      toolchain = pkgs: pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+      cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
     in
     {
+      packages = forAll (pkgs: rec {
+        pace =
+          let
+            rustPlatform = pkgs.makeRustPlatform {
+              cargo = toolchain pkgs;
+              rustc = toolchain pkgs;
+            };
+          in
+          rustPlatform.buildRustPackage {
+            pname = "pace";
+            inherit (cargoToml.package) version;
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [
+                ./Cargo.toml
+                ./Cargo.lock
+                ./src
+                # `cargo test` builds the examples as well as the tests.
+                ./examples
+                ./tests
+              ];
+            };
+            cargoLock.lockFile = ./Cargo.lock;
+            # tests/cli.rs runs these; the build sandbox has neither.
+            nativeCheckInputs = [
+              pkgs.git
+              pkgs.ps
+            ];
+            meta = {
+              inherit (cargoToml.package) description;
+              license = with pkgs.lib.licenses; [
+                mit
+                asl20
+              ];
+              mainProgram = "pace";
+            };
+          };
+        default = pace;
+      });
+
+      apps = forAll (pkgs: {
+        default = {
+          type = "app";
+          program = pkgs.lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.pace;
+          meta.description = cargoToml.package.description;
+        };
+      });
+
       devShells = forAll (pkgs: {
-        # The toolchain, its components and its cross targets come from
-        # rust-toolchain.toml, which CI's rustup reads too.
         default = pkgs.mkShell {
           packages = [
-            (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml)
+            (toolchain pkgs)
             pkgs.actionlint
             pkgs.shellcheck
             # Runs the mod's line.ts tests; 22.18+ strips TypeScript types.
