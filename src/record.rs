@@ -28,8 +28,7 @@ use serde::{Deserialize, Serialize};
 /// job's typical cores are on its record.
 ///
 /// 5: a booking is at least one core, so a peer whose typical cores are 0
-/// holds one that rules 4 left free; and runs held by the cores they were
-/// told raise typical cores (`estimate::typical_cores`).
+/// holds one that rules 4 left free.
 pub const RULES: u32 = 5;
 
 /// A process, identified so that a reused pid is not mistaken for it.
