@@ -6,8 +6,14 @@
 //! 2. [`Tier::Repo`]: the same command line run in the same directory
 //!    relative to its worktree, in any worktree of the same repository, so a
 //!    new worktree of a known repository is not cold.
-//! 3. [`Tier::Program`]: the same program and subcommand anywhere, looking
-//!    past launchers that only run another command.
+//! 3. [`Tier::Program`]: the same program and subcommand anywhere.
+//!
+//! Every tier looks past launchers that only run another command
+//! ([`without_launchers`]): `timeout 120 pnpm test` is the same command
+//! line as `pnpm test`, since agents wrap their calls in `timeout` and would
+//! otherwise never meet the history of the bare command. The comparison is
+//! made when history is read, so runs recorded with their full command line
+//! keep matching.
 //!
 //! The repository is the git common directory of the directory the command
 //! starts in; outside git, that directory itself. `--name` replaces the
@@ -87,8 +93,9 @@ impl Identity {
     /// Whether `other` is the same job as this one in `tier`. A field the
     /// other identity lacks (written by an older copy) never matches.
     pub fn matches(&self, other: &Identity, tier: Tier) -> bool {
-        let same_key =
-            self.name == other.name && (self.name.is_some() || self.command == other.command);
+        let same_key = self.name == other.name
+            && (self.name.is_some()
+                || without_launchers(&self.command) == without_launchers(&other.command));
         match tier {
             Tier::Dir => same_key && self.cwd == other.cwd,
             Tier::Repo => {

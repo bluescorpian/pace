@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::identity::Identity;
+use crate::identity::{Identity, without_launchers};
 use crate::record::Priority;
 use crate::settings::Settings;
 use crate::store::Locked;
@@ -145,7 +145,7 @@ fn compact(lines: &[String], settings: &Settings) -> Vec<String> {
     for (i, run) in parsed.iter().enumerate().rev() {
         let Some(run) = run else { continue };
         let key = (
-            run.id.command.clone(),
+            without_launchers(&run.id.command).to_vec(),
             run.id.name.clone(),
             run.id.cwd.clone(),
         );
