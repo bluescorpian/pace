@@ -31,6 +31,7 @@ fn job(seq: u64, state: State, mem: u64) -> Record {
         root: None,
         measured_mem: None,
         runtime_limit_secs: None,
+        extra: Default::default(),
     }
 }
 

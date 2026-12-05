@@ -1146,7 +1146,7 @@ fn every_run_is_recorded_and_history_is_bounded_per_command() {
 }
 
 #[test]
-fn a_field_another_copy_changes_survives_the_wrappers_samples() {
+fn fields_another_copy_changed_or_added_survive_the_wrappers_samples() {
     use pace::record::Priority;
     use pace::settings::Settings;
     use pace::store::Store;
@@ -1169,6 +1169,10 @@ fn a_field_another_copy_changes_survives_the_wrappers_samples() {
         let locked = store.lock(Duration::from_secs(5)).unwrap();
         let mut record = locked.entries(&settings).unwrap().remove(0).record;
         record.priority = Priority::Bulk;
+        // A field from a newer version, which this one does not know.
+        record
+            .extra
+            .insert("from_the_future".into(), serde_json::json!(7));
         locked.write(&record).unwrap();
         record.refreshed_ms
     };
@@ -1176,7 +1180,12 @@ fn a_field_another_copy_changes_survives_the_wrappers_samples() {
     wait_for("samples after the change", || {
         read().refreshed_ms > changed_at + 200
     });
-    assert_eq!(read().priority, Priority::Bulk);
+    let after = read();
+    assert_eq!(after.priority, Priority::Bulk);
+    assert_eq!(
+        after.extra.get("from_the_future"),
+        Some(&serde_json::json!(7))
+    );
     release(&work, "a");
     assert!(finish(job).status.success());
 }

@@ -187,3 +187,28 @@ fn a_run_stopped_at_its_limit_raises_the_next_limit() {
     let next = runtime_limit(&runs, &build(), None, &s).after.unwrap();
     assert!(next >= ceiling, "{next:?}");
 }
+
+#[test]
+fn after_a_success_stops_raise_the_limit_only_up_to_a_cap() {
+    let s = Settings::default();
+    let hour = Duration::from_secs(3600);
+    let ceiling = Duration::from_secs(s.limit_ceiling_secs);
+    let cap = ceiling.max(hour.mul_f64(s.limit_factor));
+    let first = hour.mul_f64(s.limit_factor);
+    let runs = vec![
+        run(&build(), 3600, 0, G),
+        stopped(&build(), first.as_secs()),
+        stopped(&build(), first.mul_f64(s.limit_factor).as_secs()),
+    ];
+    let next = runtime_limit(&runs, &build(), None, &s).after.unwrap();
+    assert_eq!(next, cap);
+
+    // With no success, stops keep raising it.
+    let long = ceiling.mul_f64(s.limit_factor * s.limit_factor);
+    let runs = vec![
+        stopped(&build(), ceiling.as_secs()),
+        stopped(&build(), long.as_secs()),
+    ];
+    let next = runtime_limit(&runs, &build(), None, &s).after.unwrap();
+    assert_eq!(next, long.mul_f64(s.limit_factor));
+}
