@@ -6,10 +6,11 @@
 //! reading it works from is [`read`], which `PACE_CPU` replaces for tests.
 //!
 //! - *Reserve*: each job books its typical cores (the mean its recent runs
-//!   used), rounded up, at most every core; a job never seen books every
-//!   core. A waiter starts only if its booking fits in the cores the
-//!   running jobs have not booked. Each job is told its booking in
-//!   `PACE_CORES` and in the tool variables of [`TOOL_VARIABLES`].
+//!   used), rounded up, at least one and at most every core; a job never
+//!   seen books every core. A waiter starts only if its booking fits in
+//!   the cores the running jobs have not booked. Each job is told its
+//!   booking in `PACE_CORES` and in the tool variables of
+//!   [`TOOL_VARIABLES`].
 //! - *Live*: a waiter starts while the machine's measured CPU use, plus the
 //!   typical cores of each job started in the last `cpu_settle_secs` (whose
 //!   use the reading does not show yet), is under `cpu_line_pct` of the
@@ -147,11 +148,14 @@ impl Meter {
 }
 
 /// The cores a job books under the reserve rule (decision 16): its typical
-/// cores rounded up, at most `cores`; every core for a job never seen.
+/// cores rounded up, at least one and at most `cores`; every core for a job
+/// never seen. A job that used no measurable CPU (a sleep) still needs a
+/// core to run, and is told one ([`job_env`]); booking none would leave it
+/// unbounded beside the others.
 pub fn booking(typical: Option<f64>, cores: u32) -> u32 {
     match typical {
         Some(t) if t.is_finite() => {
-            let up = t.max(0.0).ceil();
+            let up = t.ceil().max(1.0);
             if up >= f64::from(cores) {
                 cores
             } else {
