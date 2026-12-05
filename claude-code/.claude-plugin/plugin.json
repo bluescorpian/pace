@@ -1,0 +1,20 @@
+{
+  "name": "pace",
+  "version": "0.1.0",
+  "description": "Runs heavy Bash commands (tests, typechecks, builds) under pace, the machine-wide scheduler, when your rules allow them as typed.",
+  "license": "UNLICENSED",
+  "userConfig": {
+    "patterns": {
+      "type": "string",
+      "title": "Heavy patterns",
+      "description": "Commands to run under pace, one per line or comma-separated, e.g. `pnpm test, cargo test`; a word ending in * matches any word it starts. Empty: the built-in defaults.",
+      "default": ""
+    },
+    "binary": {
+      "type": "string",
+      "title": "pace binary",
+      "description": "Absolute path to the pace binary. Empty: the first pace on PATH.",
+      "default": ""
+    }
+  }
+}
