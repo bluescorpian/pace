@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use pace::capacity::Capacity;
+use pace::cpu::{CpuRule, Reading, booking};
 use pace::decide::{Decision, decide};
 use pace::record::{MemSource, Priority, ProcId, RULES, Record, State};
 use pace::settings::Settings;
@@ -36,6 +37,7 @@ fn job(seq: u64, state: State, mem: u64) -> Record {
         runtime_limit_secs: None,
         expected_duration_ms: None,
         history_nearby: None,
+        typical_cores: None,
         extra: Default::default(),
     }
 }
@@ -61,7 +63,14 @@ fn settings() -> Settings {
 }
 
 fn starts(records: &[Record], me: &Record, available: u64) -> bool {
-    decide(records, me, cap(available), NOW, &settings()) == Decision::Start
+    decide(
+        records,
+        me,
+        cap(available),
+        Reading::default(),
+        NOW,
+        &settings(),
+    ) == Decision::Start
 }
 
 #[test]
@@ -316,4 +325,173 @@ fn jobs_let_past_a_starved_job_do_not_make_room_for_more() {
     let next = small(4);
     let all = [running, big, first, next.clone()];
     assert!(!starts(&all, &next, 10 * G));
+}
+
+// CPU (decisions 16 and 22 with cores). Memory is ample throughout, so only
+// cores can hold a start.
+
+fn cpu_settings(rule: CpuRule) -> Settings {
+    Settings {
+        cpu_rule: rule,
+        cpu_line_pct: 80.0,
+        cpu_settle_secs: 10,
+        ..settings()
+    }
+}
+
+fn starts_on(records: &[Record], me: &Record, cpu: Reading, rule: CpuRule) -> bool {
+    decide(records, me, cap(16 * G), cpu, NOW, &cpu_settings(rule)) == Decision::Start
+}
+
+fn cores(seq: u64, state: State, typical: Option<f64>) -> Record {
+    let mut r = job(seq, state, G);
+    r.typical_cores = typical;
+    if state == State::Running {
+        r.started_ms = Some(NOW - 5 * MIN);
+    }
+    r
+}
+
+const TWELVE: Reading = Reading {
+    cores: 12,
+    busy: None,
+};
+
+#[test]
+fn under_reserve_a_job_books_its_typical_cores_rounded_up_and_waits_unless_they_fit() {
+    // 5.2 books 6 of 12, leaving 6: 5.5 books 6 and fits, 6.1 books 7.
+    let running = cores(1, State::Running, Some(5.2));
+    let fits = cores(2, State::Waiting, Some(5.5));
+    assert!(starts_on(
+        &[running.clone(), fits.clone()],
+        &fits,
+        TWELVE,
+        CpuRule::Reserve
+    ));
+    let over = cores(2, State::Waiting, Some(6.1));
+    assert!(!starts_on(
+        &[running, over.clone()],
+        &over,
+        TWELVE,
+        CpuRule::Reserve
+    ));
+    // A booking never exceeds the core count.
+    assert_eq!(booking(Some(30.0), 12), 12);
+}
+
+#[test]
+fn under_reserve_a_never_seen_job_books_the_whole_machine_but_starts_alone() {
+    let unknown = cores(1, State::Running, None);
+    let me = cores(2, State::Waiting, Some(1.0));
+    assert!(!starts_on(
+        &[unknown, me.clone()],
+        &me,
+        TWELVE,
+        CpuRule::Reserve
+    ));
+    let alone = cores(1, State::Waiting, None);
+    assert!(starts_on(
+        std::slice::from_ref(&alone),
+        &alone,
+        TWELVE,
+        CpuRule::Reserve
+    ));
+    // Beside a small job it waits.
+    let small = cores(2, State::Running, Some(1.0));
+    assert!(!starts_on(
+        &[small, alone.clone()],
+        &alone,
+        TWELVE,
+        CpuRule::Reserve
+    ));
+}
+
+#[test]
+fn with_the_cpu_rule_off_cores_play_no_part() {
+    let unknown = cores(1, State::Running, None);
+    let me = cores(2, State::Waiting, None);
+    assert!(starts_on(&[unknown, me.clone()], &me, TWELVE, CpuRule::Off));
+}
+
+#[test]
+fn under_live_a_job_starts_while_measured_use_is_under_the_line() {
+    // 10 cores, line at 8; an old job's use is in the reading.
+    let running = cores(1, State::Running, Some(4.0));
+    let me = cores(2, State::Waiting, Some(9.0));
+    let all = [running, me.clone()];
+    let busy = |b| Reading {
+        cores: 10,
+        busy: Some(b),
+    };
+    assert!(starts_on(&all, &me, busy(7.9), CpuRule::Live));
+    assert!(!starts_on(&all, &me, busy(8.0), CpuRule::Live));
+}
+
+#[test]
+fn under_live_a_just_started_job_counts_at_its_typical_size() {
+    let reading = Reading {
+        cores: 10,
+        busy: Some(5.0),
+    };
+    let me = cores(2, State::Waiting, Some(1.0));
+    let mut fresh = cores(1, State::Running, Some(4.0));
+    fresh.started_ms = Some(NOW - 2000);
+    // 5 measured + 4 not yet showing = 9, over the line of 8.
+    assert!(!starts_on(
+        &[fresh.clone(), me.clone()],
+        &me,
+        reading,
+        CpuRule::Live
+    ));
+    // Once settled its use is in the 5 measured.
+    fresh.started_ms = Some(NOW - MIN);
+    assert!(starts_on(&[fresh, me.clone()], &me, reading, CpuRule::Live));
+}
+
+/// Decision 22 on cores: 12 cores, a job booking 6 that ends in 10 minutes,
+/// and a starved job booking 10 that does not fit now.
+fn behind_a_starved_cpu_job(me: &Record, also: Option<Record>) -> bool {
+    let mut running = cores(1, State::Running, Some(6.0));
+    running.expected_duration_ms = Some(15 * MIN);
+    let mut big = cores(2, State::Waiting, Some(10.0));
+    big.arrived_ms = NOW - 31 * MIN;
+    big.priority = Priority::Bulk;
+    let mut all = vec![running, big, me.clone()];
+    all.extend(also);
+    starts_on(&all, me, TWELVE, CpuRule::Reserve)
+}
+
+fn later_cpu(seq: u64, typical: f64, duration_ms: Option<u64>) -> Record {
+    let mut r = cores(seq, State::Waiting, Some(typical));
+    r.priority = Priority::Urgent;
+    r.expected_duration_ms = duration_ms;
+    r
+}
+
+#[test]
+fn past_a_starved_job_only_a_job_whose_cores_fit_beside_it_once_the_running_ones_end_starts() {
+    // 2 + 10 fits in the 12 that will be free; 3 + 10 does not.
+    assert!(behind_a_starved_cpu_job(&later_cpu(3, 2.0, None), None));
+    assert!(!behind_a_starved_cpu_job(&later_cpu(3, 3.0, None), None));
+    // Ending before the starved job could start also passes.
+    assert!(behind_a_starved_cpu_job(
+        &later_cpu(3, 3.0, Some(5 * MIN)),
+        None
+    ));
+    assert!(!behind_a_starved_cpu_job(
+        &later_cpu(3, 3.0, Some(20 * MIN)),
+        None
+    ));
+}
+
+#[test]
+fn jobs_let_past_a_starved_job_do_not_take_its_cores_either() {
+    let mut first = later_cpu(3, 2.0, None);
+    first.state = State::Running;
+    first.started_ms = Some(NOW);
+    // 2 + 2 + 10 is over 12, though 2 alone fits now beside the running 6.
+    assert!(!behind_a_starved_cpu_job(
+        &later_cpu(4, 2.0, None),
+        Some(first)
+    ));
 }

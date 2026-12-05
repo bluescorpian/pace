@@ -1354,3 +1354,65 @@ fn runs_of_the_same_program_elsewhere_never_put_a_job_in_the_fast_lane() {
     let report = why(&dir, &elsewhere, &cmd);
     assert!(!report.contains("fast lane"), "{report}");
 }
+
+// CPU (decisions 17 and 18).
+
+fn config(dir: &Path, extra: &str) {
+    std::fs::write(
+        dir.join("config.toml"),
+        format!("poll_interval_ms = 50\n{extra}"),
+    )
+    .unwrap();
+}
+
+/// A command that prints `PACE_CORES`, `CARGO_BUILD_JOBS` and
+/// `RUST_TEST_THREADS` as it sees them.
+fn cores_probe() -> Vec<String> {
+    if cfg!(windows) {
+        shell("\"cores=$env:PACE_CORES cargo=$env:CARGO_BUILD_JOBS test=$env:RUST_TEST_THREADS\"")
+    } else {
+        shell("echo cores=$PACE_CORES cargo=$CARGO_BUILD_JOBS test=$RUST_TEST_THREADS")
+    }
+}
+
+fn probe_cores(dir: &Path) -> String {
+    let out = run(pace(dir, "6G/16G")
+        .env("PACE_CPU", "4")
+        .env_remove("PACE_CORES")
+        .env_remove("CARGO_BUILD_JOBS")
+        .env("RUST_TEST_THREADS", "3")
+        .args(cores_probe()));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    text(&out.stdout)
+}
+
+#[test]
+fn under_reserve_a_job_is_told_its_booking_and_a_callers_own_variable_is_kept() {
+    let dir = state("cores-reserve");
+    // Never seen: it books all 4 cores.
+    let seen = probe_cores(&dir);
+    assert!(seen.contains("cores=4 cargo=4 test=3"), "{seen}");
+
+    let dir = state("cores-live");
+    config(&dir, "cpu_rule = \"live\"\n");
+    let seen = probe_cores(&dir);
+    assert!(seen.contains("cores= cargo= test=3"), "{seen}");
+}
+
+#[cfg(unix)]
+fn niceness(cmd: &mut Command) -> i32 {
+    let out = run(cmd.args(shell("ps -o nice= -p $$")));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    text(&out.stdout).trim().parse().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn jobs_run_at_lowered_priority_unless_turned_off() {
+    let own = niceness(&mut Command::new("env"));
+    let dir = state("nice-on");
+    assert!(niceness(&mut pace(&dir, "6G/16G")) > own);
+    let dir = state("nice-off");
+    config(&dir, "lower_priority = false\n");
+    assert_eq!(niceness(&mut pace(&dir, "6G/16G")), own);
+}

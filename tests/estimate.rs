@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
-use pace::estimate::{LimitFrom, MemFrom, expected_duration, expected_mem, runtime_limit};
+use pace::estimate::{
+    LimitFrom, MemFrom, expected_duration, expected_mem, runtime_limit, typical_cores,
+};
 use pace::history::Run;
 use pace::identity::{Identity, Tier, program_key};
 use pace::settings::Settings;
@@ -226,4 +228,22 @@ fn expected_duration_is_the_median_of_recent_successes_and_none_without_one() {
     let est = expected_duration(&runs, &b, &s).unwrap();
     assert_eq!(est.duration, Duration::from_secs(20));
     assert!(expected_duration(&[run(&b, 900, 1, G)], &b, &s).is_none());
+}
+
+#[test]
+fn typical_cores_are_the_mean_of_recent_runs_skipping_fast_failures() {
+    let s = Settings::default();
+    let with = |secs, exit, cores| Run {
+        mean_cores: Some(cores),
+        ..run(&build(), secs, exit, G)
+    };
+    let runs = vec![
+        with(60, 0, 1.0),
+        with(60, 0, 2.0),
+        with(60, 0, 3.6),
+        with(5, 1, 12.0),
+    ];
+    let est = typical_cores(&runs, &build(), &s).unwrap();
+    assert!((est.cores - 2.2).abs() < 1e-9, "{est:?}");
+    assert_eq!(typical_cores(&[], &build(), &s), None);
 }
