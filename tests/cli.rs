@@ -450,3 +450,389 @@ mod unix {
         assert_eq!(text(&out.stdout), "ran-status-command\n");
     }
 }
+
+// The repo shim (`pace init`, decision 25). "Absent" is a PATH with no
+// directory holding a pace binary; "present" puts the built one in front.
+
+const PACE_EXE: &str = if cfg!(windows) { "pace.exe" } else { "pace" };
+
+fn path_without_pace() -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap();
+    std::env::join_paths(std::env::split_paths(&path).filter(|d| !d.join(PACE_EXE).exists()))
+        .unwrap()
+}
+
+fn path_with(dir: &Path) -> std::ffi::OsString {
+    let rest = path_without_pace();
+    std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&rest)))
+        .unwrap()
+}
+
+fn built_pace_dir() -> PathBuf {
+    Path::new(PACE).parent().unwrap().to_path_buf()
+}
+
+fn init(form: &str, dest: &Path) -> PathBuf {
+    let out = run(Command::new(PACE).args(["init", form]).arg(dest));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(dest.is_file());
+    dest.to_path_buf()
+}
+
+/// A command that prints whether it runs as a pace job.
+fn job_probe() -> Vec<String> {
+    if cfg!(windows) {
+        ["cmd", "/c", "set", "PACE_JOB"].map(String::from).to_vec()
+    } else {
+        shell("echo job=${PACE_JOB:-none}")
+    }
+}
+
+fn saw_job(stdout: &str) -> bool {
+    if cfg!(windows) {
+        stdout.contains("PACE_JOB=")
+    } else {
+        assert!(stdout.contains("job="), "probe did not run: {stdout:?}");
+        !stdout.contains("job=none")
+    }
+}
+
+/// Runs `cmd` with `input` on stdin.
+fn run_with_stdin(cmd: &mut Command, input: &[u8]) -> Output {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    finish(child)
+}
+
+/// What every shim relies on from every later pace (src/init.rs): `pace
+/// --version` prints `pace ` first on stdout, and `pace -- CMD` runs CMD.
+#[test]
+fn the_contract_shims_rely_on_holds() {
+    let out = run(Command::new(PACE).arg("--version"));
+    assert!(out.status.success());
+    assert!(
+        text(&out.stdout).starts_with("pace "),
+        "{}",
+        text(&out.stdout)
+    );
+
+    let dir = state("contract");
+    let out = run(pace(&dir, "8G/16G").args(["--"]).args(job_probe()));
+    assert!(saw_job(&text(&out.stdout)), "{}", text(&out.stderr));
+}
+
+#[test]
+fn init_never_replaces_an_existing_file_unless_forced() {
+    let work = scratch("init-force");
+    let printed = run(Command::new(PACE).args(["init", "sh", "-"]));
+    assert!(printed.status.success());
+    assert!(text(&printed.stdout).starts_with("#!/bin/sh"));
+
+    let dest = work.join("pace.sh");
+    std::fs::write(&dest, "mine\n").unwrap();
+    let out = run(Command::new(PACE).args(["init", "sh"]).arg(&dest));
+    assert!(!out.status.success());
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), "mine\n");
+
+    let out = run(Command::new(PACE)
+        .args(["init", "--force", "sh"])
+        .arg(&dest));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(std::fs::read(&dest).unwrap(), printed.stdout);
+
+    // A directory gets the form's default name.
+    let out = run(Command::new(PACE).args(["init", "node"]).arg(&work));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(work.join("pace.mjs").is_file());
+}
+
+#[test]
+fn node_snippet_runs_the_step_under_pace_only_when_pace_is_usable() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("SKIPPED: node not found on PATH");
+        return;
+    }
+    let dir = state("shim-node");
+    let work = scratch("shim-node-work");
+    init("node", &work.join("pace.mjs"));
+    std::fs::write(
+        work.join("gate.mjs"),
+        "import { spawnSync } from \"node:child_process\";\n\
+         import { withPace } from \"./pace.mjs\";\n\
+         const [cmd, args] = withPace(process.argv[2], process.argv.slice(3));\n\
+         const r = spawnSync(cmd, args, { stdio: \"inherit\" });\n\
+         process.exit(r.status ?? 99);\n",
+    )
+    .unwrap();
+    let gate = |path: std::ffi::OsString, pace_off: bool| {
+        let mut cmd = Command::new(which("node"));
+        cmd.current_dir(&work)
+            .env("PATH", path)
+            .env("PACE_DIR", &dir)
+            .env("PACE_CAPACITY", "8G/16G")
+            .env_remove("PACE_JOB")
+            .env_remove("PACE")
+            .arg("gate.mjs")
+            .args(job_probe());
+        if pace_off {
+            cmd.env("PACE", "0");
+        }
+        run(&mut cmd)
+    };
+
+    let out = gate(path_without_pace(), false);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(!saw_job(&text(&out.stdout)), "ran under pace while absent");
+
+    let out = gate(path_with(&built_pace_dir()), false);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(saw_job(&text(&out.stdout)), "did not run under pace");
+
+    let out = gate(path_with(&built_pace_dir()), true);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(!saw_job(&text(&out.stdout)), "PACE=0 still ran under pace");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = scratch("shim-node-fake");
+        let fake = bin.join("pace");
+        std::fs::write(&fake, "#!/bin/sh\necho 'other tool 1.0'\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = gate(path_with(&bin), false);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(!saw_job(&text(&out.stdout)), "ran under an unrelated pace");
+    }
+}
+
+/// The full path of `program` on PATH.
+fn which(program: &str) -> PathBuf {
+    let names: Vec<String> = if cfg!(windows) {
+        vec![format!("{program}.exe"), format!("{program}.cmd")]
+    } else {
+        vec![program.to_owned()]
+    };
+    std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .flat_map(|d| names.iter().map(move |n| d.join(n)))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| panic!("{program} not on PATH"))
+}
+
+#[cfg(unix)]
+mod sh_shim {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const STEP: &str = "cat; printf '%s|' \"$@\"; echo \"job=${PACE_JOB:-none}\"; exit 3";
+
+    fn shim(name: &str) -> (PathBuf, PathBuf) {
+        let work = scratch(name);
+        (init("sh", &work.join("pace.sh")), work)
+    }
+
+    fn step(shim: &Path, path: std::ffi::OsString, dir: &Path) -> Command {
+        let mut cmd = Command::new(shim);
+        cmd.env("PATH", path)
+            .env("PACE_DIR", dir)
+            .env("PACE_CAPACITY", "8G/16G")
+            .env_remove("PACE_JOB")
+            .env_remove("PACE")
+            .args(["sh", "-c", STEP, "step", "a b", "c"]);
+        cmd
+    }
+
+    /// A directory holding an executable `pace` with this script body.
+    fn fake_pace(name: &str, body: &str) -> PathBuf {
+        let bin = scratch(name);
+        let file = bin.join("pace");
+        std::fs::write(&file, body).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    #[test]
+    fn without_pace_the_step_runs_bare_with_its_status_args_stdin_and_output() {
+        let dir = state("sh-absent");
+        let (shim, _) = shim("sh-absent-work");
+        let out = run_with_stdin(&mut step(&shim, path_without_pace(), &dir), b"in\n");
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(text(&out.stdout), "in\na b|c|job=none\n");
+        assert_eq!(text(&out.stderr), "");
+    }
+
+    #[test]
+    fn with_pace_the_step_runs_under_it_intact() {
+        let dir = state("sh-present");
+        let (shim, _) = shim("sh-present-work");
+        let mut cmd = step(&shim, path_with(&built_pace_dir()), &dir);
+        let out = run_with_stdin(&mut cmd, b"in\n");
+        assert_eq!(out.status.code(), Some(3));
+        let stdout = text(&out.stdout);
+        assert!(stdout.starts_with("in\na b|c|job="), "{stdout}");
+        assert!(saw_job(&stdout), "{stdout}");
+        assert_only_pace_lines(&text(&out.stderr));
+    }
+
+    #[test]
+    fn pace_0_runs_the_step_bare_even_with_pace_present() {
+        let dir = state("sh-off");
+        let (shim, _) = shim("sh-off-work");
+        let mut cmd = step(&shim, path_with(&built_pace_dir()), &dir);
+        let out = run_with_stdin(cmd.env("PACE", "0"), b"in\n");
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(text(&out.stdout), "in\na b|c|job=none\n");
+        assert_eq!(jobs(&dir), 0);
+    }
+
+    #[test]
+    fn a_broken_or_unrelated_pace_never_stops_the_step() {
+        let dir = state("sh-broken");
+        let (shim, _) = shim("sh-broken-work");
+        let fakes = [
+            fake_pace(
+                "sh-fake-other",
+                "#!/bin/sh\necho 'other tool 1.0'\nexit 0\n",
+            ),
+            fake_pace("sh-fake-fails", "#!/bin/sh\nexit 1\n"),
+            fake_pace("sh-fake-noexec", "\x7fELF garbage"),
+        ];
+        for bin in &fakes {
+            let out = run_with_stdin(&mut step(&shim, path_with(bin), &dir), b"in\n");
+            assert_eq!(out.status.code(), Some(3), "{bin:?}: {}", text(&out.stderr));
+            assert_eq!(text(&out.stdout), "in\na b|c|job=none\n", "{bin:?}");
+        }
+    }
+
+    #[test]
+    fn a_shimmed_step_queues_like_any_job() {
+        let dir = state("sh-queue");
+        let (shim, work) = shim("sh-queue-work");
+        let first = held(&dir, &work, "a", "4G");
+        // No --mem: the shim's step takes the default size, which does not
+        // fit beside the held job.
+        let second = Command::new(&shim)
+            .current_dir(&work)
+            .env("PATH", path_with(&built_pace_dir()))
+            .env("PACE_DIR", &dir)
+            .env("PACE_CAPACITY", "6G/16G")
+            .env_remove("PACE_JOB")
+            .env_remove("PACE")
+            .args(shell(&touch("b.ran")))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for("shimmed step to queue", || jobs(&dir) == 2);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!work.join("b.ran").exists(), "shimmed step ran alongside");
+        release(&work, "a");
+        assert!(finish(first).status.success());
+        let out = finish(second);
+        assert!(out.status.success());
+        assert!(work.join("b.ran").exists());
+        assert!(
+            text(&out.stderr).contains("queued"),
+            "{}",
+            text(&out.stderr)
+        );
+    }
+}
+
+#[cfg(windows)]
+mod cmd_shim {
+    use super::*;
+
+    fn shim(name: &str) -> PathBuf {
+        init("cmd", &scratch(name).join("pace.cmd"))
+    }
+
+    fn step(shim: &Path, path: std::ffi::OsString, dir: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(shim);
+        cmd.env("PATH", path)
+            .env("PACE_DIR", dir)
+            .env("PACE_CAPACITY", "8G/16G")
+            .env_remove("PACE_JOB")
+            .env_remove("PACE")
+            .args(args);
+        cmd
+    }
+
+    const PROBE: [&str; 4] = ["cmd", "/c", "set", "PACE_JOB"];
+
+    /// A directory holding a `pace.exe` with these bytes, or a copy of
+    /// `copy_of` when given.
+    fn fake_pace(name: &str, copy_of: Option<&Path>, bytes: &[u8]) -> PathBuf {
+        let bin = scratch(name);
+        match copy_of {
+            Some(src) => std::fs::copy(src, bin.join("pace.exe")).map(drop).unwrap(),
+            None => std::fs::write(bin.join("pace.exe"), bytes).unwrap(),
+        }
+        bin
+    }
+
+    #[test]
+    fn without_pace_the_step_runs_bare_with_its_status_stdin_and_output() {
+        let dir = state("cmd-absent");
+        let shim = shim("cmd-absent-work");
+        let out = run(&mut step(&shim, path_without_pace(), &dir, &PROBE));
+        assert!(!saw_job(&text(&out.stdout)));
+        let out = run(&mut step(
+            &shim,
+            path_without_pace(),
+            &dir,
+            &["cmd", "/c", "exit", "3"],
+        ));
+        assert_eq!(out.status.code(), Some(3));
+        let out = run_with_stdin(
+            &mut step(&shim, path_without_pace(), &dir, &["findstr", "x"]),
+            b"x1\r\ny2\r\n",
+        );
+        assert_eq!(text(&out.stdout).trim_end(), "x1");
+    }
+
+    #[test]
+    fn with_pace_the_step_runs_under_it_and_pace_0_turns_that_off() {
+        let dir = state("cmd-present");
+        let shim = shim("cmd-present-work");
+        let path = path_with(&built_pace_dir());
+        let out = run(&mut step(&shim, path.clone(), &dir, &PROBE));
+        assert!(saw_job(&text(&out.stdout)), "{}", text(&out.stderr));
+        let out = run(&mut step(
+            &shim,
+            path.clone(),
+            &dir,
+            &["cmd", "/c", "exit", "3"],
+        ));
+        assert_eq!(out.status.code(), Some(3));
+        let out = run(step(&shim, path, &dir, &PROBE).env("PACE", "0"));
+        assert!(!saw_job(&text(&out.stdout)));
+        assert_eq!(jobs(&dir), 0);
+    }
+
+    #[test]
+    fn a_broken_or_unrelated_pace_never_stops_the_step() {
+        let dir = state("cmd-broken");
+        let shim = shim("cmd-broken-work");
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let fakes = [
+            fake_pace("cmd-fake-other", Some(&system.join("whoami.exe")), b""),
+            fake_pace("cmd-fake-garbage", None, b"not a program"),
+        ];
+        for bin in &fakes {
+            let out = run(&mut step(
+                &shim,
+                path_with(bin),
+                &dir,
+                &["cmd", "/c", "exit", "3"],
+            ));
+            assert_eq!(out.status.code(), Some(3), "{bin:?}: {}", text(&out.stderr));
+        }
+    }
+}
