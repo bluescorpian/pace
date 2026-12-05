@@ -28,7 +28,7 @@ test('trailing pipes and redirects stay where they are', () => {
 
 // Decision 27: the prefix goes before a `timeout` that wraps the heavy
 // command, so the timeout counts from the start, not from the enqueue.
-test('a timeout wrapping the heavy command goes after the prefix', { todo: 'line.ts puts pace inside the timeout' }, () => {
+test('a timeout wrapping the heavy command goes after the prefix', () => {
   assert.equal(wrap('timeout 120 pnpm test'), `${PACE} timeout 120 pnpm test`)
   assert.equal(wrap('cd web && timeout 5m pnpm test | tail'), `cd web && ${PACE} timeout 5m pnpm test | tail`)
 })
