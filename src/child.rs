@@ -11,6 +11,19 @@
 //!   keeps working; only TERM, which is aimed at the wrapper alone, is
 //!   passed on, to the child. A SIGKILLed wrapper cannot pass anything on:
 //!   the tree outlives it, and peers count it until its root exits.
+//!
+//!   Known gap: the choice is made once, at spawn. `pace cmd &` in an
+//!   interactive shell starts in the background, so the child gets its own
+//!   group; a later `fg` hands the terminal to the wrapper's group only, and
+//!   a child that then reads the terminal is stopped (SIGTTIN) and stays
+//!   stopped, with the wrapper waiting on it; Ctrl-C cannot end it either,
+//!   since a stopped process holds the signal until continued, and a
+//!   continued one stops again at its next read. Only SIGKILL to the
+//!   child's process group ends it.
+//!   Not fixed: following the terminal would mean moving the child's group
+//!   into the foreground on every `fg` and relaying Ctrl-Z back to the
+//!   shell, a job-control proxy; sharing the group whenever stdin is a
+//!   terminal would lose the tree kill for background jobs.
 //! - Windows: the wrapper puts itself in a job object that kills every
 //!   process in it when the last handle closes, then starts the child, which
 //!   inherits the job. If the wrapper dies, however it dies, the tree dies
