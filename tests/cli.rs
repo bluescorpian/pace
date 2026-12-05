@@ -479,7 +479,10 @@ fn init(form: &str, dest: &Path) -> PathBuf {
 /// A command that prints whether it runs as a pace job.
 fn job_probe() -> Vec<String> {
     if cfg!(windows) {
-        ["cmd", "/c", "set", "PACE_JOB"].map(String::from).to_vec()
+        // `set PACE` lists every PACE* variable and exits 0 while one is set;
+        // PACE_DIR always is, so it succeeds bare and under pace alike.
+        // (`set PACE_JOB` alone exits 1 when PACE_JOB is unset.)
+        ["cmd", "/c", "set", "PACE"].map(String::from).to_vec()
     } else {
         shell("echo job=${PACE_JOB:-none}")
     }
@@ -487,6 +490,10 @@ fn job_probe() -> Vec<String> {
 
 fn saw_job(stdout: &str) -> bool {
     if cfg!(windows) {
+        assert!(
+            stdout.contains("PACE_DIR="),
+            "probe did not run: {stdout:?}"
+        );
         stdout.contains("PACE_JOB=")
     } else {
         assert!(stdout.contains("job="), "probe did not run: {stdout:?}");
@@ -849,7 +856,7 @@ mod cmd_shim {
         cmd
     }
 
-    const PROBE: [&str; 4] = ["cmd", "/c", "set", "PACE_JOB"];
+    const PROBE: [&str; 4] = ["cmd", "/c", "set", "PACE"];
 
     /// A directory holding a `pace.exe` with these bytes, or a copy of
     /// `copy_of` when given.
@@ -983,16 +990,25 @@ fn a_seen_peak_sets_the_expected_memory_and_why_starts_nothing() {
         text(&out.stderr)
     );
 
-    // `why` starts nothing and records nothing.
-    let before = text(&run(pace(&dir, "6G/16G").arg("history")).stdout);
+    // `why` starts nothing and records nothing. The listing is compared
+    // without its age column, which ticks over between the two reads.
+    let history = || -> Vec<String> {
+        text(&run(pace(&dir, "6G/16G").arg("history")).stdout)
+            .lines()
+            .map(|l| {
+                l.split_once(" ago ")
+                    .map_or(l, |(_, rest)| rest)
+                    .trim_start()
+                    .to_owned()
+            })
+            .collect()
+    };
+    let before = history();
     let touched = work.join("why.ran");
     why(&dir, &work, &shell(&touch("why.ran")));
     assert!(!touched.exists());
     assert_eq!(jobs(&dir), 0);
-    assert_eq!(
-        text(&run(pace(&dir, "6G/16G").arg("history")).stdout),
-        before
-    );
+    assert_eq!(history(), before);
 }
 
 #[test]
