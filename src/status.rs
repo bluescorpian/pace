@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::capacity;
 use crate::msg;
+use crate::order;
 use crate::paths;
 use crate::record::{State, now_ms};
 use crate::settings::Settings;
@@ -49,7 +50,7 @@ pub fn status() -> Result<(), String> {
     if entries.is_empty() {
         out.push_str("no jobs running or waiting\n");
     } else {
-        let rows: Vec<[String; 7]> = entries
+        let rows: Vec<[String; 8]> = entries
             .iter()
             .map(|entry| {
                 let r = &entry.record;
@@ -57,6 +58,8 @@ pub fn status() -> Result<(), String> {
                     (State::Waiting, _) if now.saturating_sub(r.refreshed_ms) > stale_ms => {
                         "waiting (stale)"
                     }
+                    (State::Waiting, _) if order::starved(r, now, &settings) => "waiting (starved)",
+                    (State::Waiting, _) if order::fast_lane(r, &settings) => "waiting (fast lane)",
                     (State::Waiting, _) => "waiting",
                     (State::Running, Owner::Wrapper) => "running",
                     (State::Running, Owner::Orphan) => "running (wrapper gone)",
@@ -67,9 +70,22 @@ pub fn status() -> Result<(), String> {
                     .filter(|_| r.state != State::Waiting)
                     .unwrap_or(r.arrived_ms);
                 let pid = r.root.map_or(r.wrapper.pid, |root| root.pid);
+                // A waiting job's class now, raised by its wait (decision 21).
+                let class = match r.state {
+                    State::Waiting => {
+                        let now_class = order::class(r, now, &settings);
+                        if now_class == r.priority {
+                            now_class.to_string()
+                        } else {
+                            format!("{now_class} (aged from {})", r.priority)
+                        }
+                    }
+                    _ => r.priority.to_string(),
+                };
                 [
                     r.seq.to_string(),
                     state.to_string(),
+                    class,
                     size::format(r.expected_mem),
                     r.measured_mem.map_or("-".into(), size::format),
                     msg::duration(Duration::from_millis(now.saturating_sub(since))),
@@ -78,8 +94,11 @@ pub fn status() -> Result<(), String> {
                 ]
             })
             .collect();
-        let header = ["JOB", "STATE", "MEM", "USED", "FOR", "PID", "COMMAND"].map(String::from);
-        let mut widths = [0usize; 7];
+        let header = [
+            "JOB", "STATE", "CLASS", "MEM", "USED", "FOR", "PID", "COMMAND",
+        ]
+        .map(String::from);
+        let mut widths = [0usize; 8];
         for row in std::iter::once(&header).chain(&rows) {
             for (width, cell) in widths.iter_mut().zip(row) {
                 *width = (*width).max(cell.chars().count());
@@ -91,7 +110,7 @@ pub fn status() -> Result<(), String> {
                 .zip(widths)
                 .enumerate()
                 .map(|(i, (cell, width))| {
-                    if i == 6 {
+                    if i == 7 {
                         cell.clone()
                     } else {
                         format!("{cell:<width$}")

@@ -317,17 +317,27 @@ impl Locked<'_> {
         write_atomic(&self.store.record_path(record.seq), &text)
     }
 
-    /// Changes some fields of the caller's own job record: applies `change`
-    /// to `mine`, the caller's copy, and to the record as it is on disk now,
-    /// and writes the latter back. Fields other copies of the tool changed
-    /// meanwhile (`pace bump`, decision 19) are kept; writing `mine` whole
-    /// would undo them. `mine` stands in when the record on disk cannot be
-    /// read.
+    /// Changes some fields of a job record: applies `change` to the record
+    /// as it is on disk now, writes it back, and leaves `mine`, the caller's
+    /// copy, equal to what was written. Fields other copies of the tool
+    /// changed meanwhile (`pace bump`, decision 19) are kept, and the caller
+    /// sees them; writing `mine` whole would undo them. `mine` stands in
+    /// when the record on disk cannot be read.
     pub fn update(&self, mine: &mut Record, change: impl Fn(&mut Record)) -> io::Result<()> {
-        change(mine);
         let mut current = self.read(mine.seq).unwrap_or_else(|| mine.clone());
         change(&mut current);
-        self.write(&current)
+        self.write(&current)?;
+        *mine = current;
+        Ok(())
+    }
+
+    /// Replaces `mine`, the caller's copy of a job record, with the record
+    /// on disk, which other copies of the tool may have changed (`pace
+    /// bump`). `mine` is kept when the record on disk cannot be read.
+    pub fn reload(&self, mine: &mut Record) {
+        if let Some(current) = self.read(mine.seq) {
+            *mine = current;
+        }
     }
 
     /// Leaves the queue: removes the record, then releases and removes the
@@ -397,6 +407,8 @@ fn unreadable(seq: u64, expected_mem: u64) -> Record {
         root: None,
         measured_mem: None,
         runtime_limit_secs: None,
+        expected_duration_ms: None,
+        history_nearby: None,
         extra: Default::default(),
     }
 }

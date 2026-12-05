@@ -156,26 +156,55 @@ fn start_time() {
         ),
     );
 
-    let mut child = helper(&["sleep", "2"]).spawn().unwrap();
+    // The child outlives the reads and is killed after them. Reads are timed
+    // by the clock, not counted: a loaded runner can stretch each short
+    // sleep several times over, and a child that exits mid-loop reads as
+    // Gone, which is not a changed start time.
+    let mut child = helper(&["sleep", "60"]).spawn().unwrap();
     let pid = child.id();
     let first = sys::process(pid);
-    let mut changes = 0;
-    for _ in 0..50 {
-        if sys::process(pid) != first {
-            changes += 1;
+    let (mut reads, mut differed, mut not_alive) = (0, 0, 0);
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(1) {
+        match sys::process(pid) {
+            now if now == first => {}
+            Probe::Alive { .. } => differed += 1,
+            _ => not_alive += 1,
         }
+        reads += 1;
         sleep(Duration::from_millis(20));
+    }
+    let verdict = match first {
+        Probe::Alive { .. } if differed == 0 && not_alive == 0 => "stable",
+        Probe::Alive { .. } => "UNSTABLE",
+        _ => "FAILED: the child did not read as alive",
+    };
+    say(
+        "start-time",
+        format_args!(
+            "child {pid} read {first:?} {reads} times over {:?}: {verdict} \
+             ({differed} other start times, {not_alive} reads not alive)",
+            began.elapsed()
+        ),
+    );
+    // Ended but not yet waited for: a zombie on Unix, a process object
+    // still held open on Windows. Either way it must read as gone.
+    child.kill().unwrap();
+    let killed = Instant::now();
+    let mut gone_after = None;
+    while killed.elapsed() < Duration::from_secs(10) {
+        if sys::process(pid) == Probe::Gone {
+            gone_after = Some(killed.elapsed());
+            break;
+        }
+        sleep(Duration::from_millis(1));
     }
     say(
         "start-time",
-        format_args!("child {pid} read {first:?} 50 times over 1s, {changes} differed"),
-    );
-    // Exited but not yet waited for: a zombie on Unix, a process object
-    // still held open on Windows. Either way it must read as gone.
-    sleep(Duration::from_millis(1500));
-    say(
-        "start-time",
-        format_args!("child after exit, before reaping: {:?}", sys::process(pid)),
+        format_args!(
+            "child after kill, before reaping: {:?} (Gone after {gone_after:?}; None: not within 10s)",
+            sys::process(pid)
+        ),
     );
     child.wait().unwrap();
     say(

@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use pace::estimate::{LimitFrom, MemFrom, expected_mem, runtime_limit};
+use pace::estimate::{LimitFrom, MemFrom, expected_duration, expected_mem, runtime_limit};
 use pace::history::Run;
 use pace::identity::{Identity, Tier, program_key};
 use pace::settings::Settings;
@@ -211,4 +211,19 @@ fn after_a_success_stops_raise_the_limit_only_up_to_a_cap() {
     ];
     let next = runtime_limit(&runs, &build(), None, &s).after.unwrap();
     assert_eq!(next, long.mul_f64(s.limit_factor));
+}
+
+#[test]
+fn expected_duration_is_the_median_of_recent_successes_and_none_without_one() {
+    let s = Settings::default();
+    let b = build();
+    let runs = vec![
+        run(&b, 10, 0, G),
+        run(&b, 900, 1, G),
+        run(&b, 30, 0, G),
+        run(&b, 20, 0, G),
+    ];
+    let est = expected_duration(&runs, &b, &s).unwrap();
+    assert_eq!(est.duration, Duration::from_secs(20));
+    assert!(expected_duration(&[run(&b, 900, 1, G)], &b, &s).is_none());
 }

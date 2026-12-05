@@ -1,6 +1,7 @@
 //! What history says about a job: the memory it is expected to need
-//! (decision 11) and how long it may run (decision 24). Pure functions of
-//! the recorded runs, the job's identity and the settings.
+//! (decision 11), how long it is expected to run (decision 20) and how long
+//! it may run (decision 24). Pure functions of the recorded runs, the job's
+//! identity and the settings.
 
 use std::time::Duration;
 
@@ -62,6 +63,37 @@ pub fn expected_mem(
         bytes: settings.default_mem.0,
         from: MemFrom::Default,
     }
+}
+
+/// A job's expected duration: the median of the durations of `runs` recent
+/// successes found in `tier`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DurationEstimate {
+    pub duration: Duration,
+    pub tier: Tier,
+    pub runs: usize,
+}
+
+/// How long a job is expected to run (decision 20): the median of its
+/// recent successful runs in the nearest tier that has any, the lower of the
+/// middle two for an even count. None for a job with no recorded success:
+/// failures and runs stopped at their limit say little about how long the
+/// work takes.
+pub fn expected_duration(
+    runs: &[Run],
+    id: &Identity,
+    settings: &Settings,
+) -> Option<DurationEstimate> {
+    Tier::ALL.into_iter().find_map(|tier| {
+        let durations: Vec<u64> = recent(runs, id, tier, settings, Run::succeeded)
+            .map(|r| r.duration_ms)
+            .collect();
+        percentile(&durations, 50).map(|ms| DurationEstimate {
+            duration: Duration::from_millis(ms),
+            tier,
+            runs: durations.len(),
+        })
+    })
 }
 
 /// The most recent `history_runs` runs matching `id` in `tier` and `keep`,

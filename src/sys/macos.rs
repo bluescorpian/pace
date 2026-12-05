@@ -18,8 +18,12 @@ pub fn memory() -> io::Result<Capacity> {
     // Activity Monitor's "Memory Used" is app memory (anonymous pages less
     // purgeable ones) plus wired plus compressed; what remains, file cache
     // and purgeable memory included, is what new work can have without
-    // compressing or swapping. Unverified on a real Mac: the CI probe prints
-    // this beside `vm_stat` and `memory_pressure` to check it.
+    // compressing or swapping. On a CI Mac this matched `vm_stat`'s free plus
+    // file-backed plus purgeable pages to within 0.2%. `memory_pressure`'s
+    // far higher "free percentage" (`kern.memorystatus_level`) is not this:
+    // on macOS it counts active, inactive, free and speculative pages (XNU
+    // osfmk/vm/vm_page.h, `AVAILABLE_NON_COMPRESSED_MEMORY`), so it calls
+    // other programs' anonymous memory free because it could be compressed.
     let app = u64::from(stats.internal_page_count).saturating_sub(u64::from(stats.purgeable_count));
     let used = (app + u64::from(stats.wire_count) + u64::from(stats.compressor_page_count)) * page;
     Ok(Capacity {

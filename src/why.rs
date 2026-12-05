@@ -11,9 +11,13 @@ use crate::capacity;
 use crate::decide::{Decision, decide};
 use crate::guard::{self, Verdict};
 use crate::msg;
+use crate::order;
 use crate::paths;
+use crate::priority;
 use crate::record::{ProcId, State, now_ms};
-use crate::run::{Plan, RunOpts, Why, describe_held, describe_limit, describe_mem};
+use crate::run::{
+    Plan, RunOpts, Why, describe_duration, describe_held, describe_limit, describe_mem,
+};
 use crate::settings::Settings;
 use crate::size;
 use crate::store::Store;
@@ -53,6 +57,28 @@ pub fn why(opts: &RunOpts) -> Result<(), String> {
         id.rel.as_deref().unwrap_or("?")
     )
     .ok();
+    writeln!(
+        out,
+        "priority: {}, {}",
+        plan.class.class,
+        priority::describe(&plan.class.from)
+    )
+    .ok();
+    writeln!(
+        out,
+        "expected duration: {}",
+        describe_duration(plan.duration.as_ref())
+    )
+    .ok();
+    if order::fast_lane(&me, &settings) {
+        writeln!(
+            out,
+            "fast lane: its recorded runs here take at most {} and {}, so it goes ahead of the queue",
+            msg::duration(Duration::from_secs(settings.fast_lane_secs)),
+            size::format(settings.fast_lane_mem.0)
+        )
+        .ok();
+    }
     writeln!(
         out,
         "expected memory: {}, {}",
@@ -103,7 +129,7 @@ pub fn why(opts: &RunOpts) -> Result<(), String> {
     }
     .ok();
 
-    let verdict = match decide(&records, &me, capacity, now, settings.stale_after()) {
+    let verdict = match decide(&records, &me, capacity, now, &settings) {
         Decision::Wait(waiting) => format!("would wait: {}", Why::Memory(waiting).describe()),
         Decision::Start => {
             match guard::check(&records, &me, capacity, pressure, now, None, &settings) {

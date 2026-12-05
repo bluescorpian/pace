@@ -20,7 +20,10 @@ use serde::{Deserialize, Serialize};
 ///
 /// 2: the guards of decision 12 (memory pressure, spacing never-seen starts)
 /// hold starts that rules 1 would make.
-pub const RULES: u32 = 2;
+///
+/// 3: waiters are ordered by priority class, aging, expected duration, the
+/// starvation limit and the fast lane (decisions 19 to 23), not by arrival.
+pub const RULES: u32 = 3;
 
 /// A process, identified so that a reused pid is not mistaken for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,16 +46,60 @@ pub enum State {
     Unknown,
 }
 
-/// Priority class (decision 19). Every job is `Normal` until priorities land;
-/// the field is recorded now so that records keep one shape.
+/// Priority class (decision 19). A waiting job's class can be changed by
+/// `pace bump`, and rises with waiting (decision 21; see [`crate::order`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Priority {
     Urgent,
     Normal,
     Bulk,
+    /// A class from a newer version, ordered as `Normal`.
     #[serde(other)]
     Unknown,
+}
+
+impl Priority {
+    /// The classes a user can name, most urgent first.
+    pub const CLASSES: [Priority; 3] = [Priority::Urgent, Priority::Normal, Priority::Bulk];
+
+    /// The class named `text` (`urgent`, `normal` or `bulk`, any case).
+    pub fn parse(text: &str) -> Option<Priority> {
+        let text = text.trim();
+        Priority::CLASSES
+            .into_iter()
+            .find(|class| class.name().eq_ignore_ascii_case(text))
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Priority::Urgent => "urgent",
+            Priority::Normal => "normal",
+            Priority::Bulk => "bulk",
+            Priority::Unknown => "unknown",
+        }
+    }
+
+    /// Where the class sorts: 0 for `Urgent`, 2 for `Bulk`.
+    pub fn rank(self) -> u8 {
+        match self {
+            Priority::Urgent => 0,
+            Priority::Normal | Priority::Unknown => 1,
+            Priority::Bulk => 2,
+        }
+    }
+
+    /// The class `steps` above this one, at most `Urgent`.
+    pub fn raised(self, steps: u64) -> Priority {
+        let rank = u64::from(self.rank()).saturating_sub(steps);
+        Priority::CLASSES[usize::try_from(rank).unwrap_or(0)]
+    }
+}
+
+impl std::fmt::Display for Priority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
 }
 
 /// Where a job's expected memory came from.
@@ -108,6 +155,19 @@ pub struct Record {
     /// None: no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_limit_secs: Option<u64>,
+    /// How long the job is expected to run, in milliseconds: the median of
+    /// its recent successful runs (decision 20). Unknown for a job with no
+    /// recorded success. Every copy orders waiters by it, so it is kept here
+    /// rather than worked out by each from history. Added in rules 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_duration_ms: Option<u64>,
+    /// Whether the expected duration and the expected memory both come from
+    /// runs in the job's directory or another worktree of its repository
+    /// (history tiers 1 and 2), not from the same program elsewhere. Only
+    /// such a job can take the fast lane (decision 23). Unknown counts as
+    /// no. Added in rules 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_nearby: Option<bool>,
     /// Fields this version does not know, from a newer one: kept as read
     /// and written back unchanged.
     #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
