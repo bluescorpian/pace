@@ -1,0 +1,7 @@
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt", "rust-src"]
+# std for the other CI operating systems, so the done gate can type-check
+# and lint them from Linux without a linker.
+targets = ["x86_64-pc-windows-msvc", "aarch64-apple-darwin"]
+profile = "minimal"
