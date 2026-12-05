@@ -1,5 +1,6 @@
 //! Running a command under the scheduler: the bare-prefix form,
-//! `pace [--mem SIZE] [--name NAME] [--timeout DURATION] [--] COMMAND...`.
+//! `pace [--mem SIZE] [--name NAME] [--priority CLASS] [--timeout DURATION]
+//! [--] COMMAND...`.
 //!
 //! Fail-open: if anything about scheduling fails before the command starts,
 //! the command runs unqueued and a `pace: warning:` line says why, every
@@ -16,13 +17,14 @@ use crate::capacity;
 use crate::child::{self, JOB_ENV};
 use crate::decide::{Decision, Waiting, decide};
 use crate::duration;
-use crate::estimate::{self, Limit, LimitFrom, MemEstimate, MemFrom};
+use crate::estimate::{self, DurationEstimate, Limit, LimitFrom, MemEstimate, MemFrom};
 use crate::guard::{self, Held, Verdict};
 use crate::history::{self, Run};
 use crate::identity::Identity;
 use crate::measure::{self, Tracker};
 use crate::msg;
 use crate::paths;
+use crate::priority::{self, Class, PRIORITY_ENV};
 use crate::record::{MemSource, Priority, ProcId, RULES, Record, State, now_ms};
 use crate::settings::Settings;
 use crate::size;
@@ -48,6 +50,8 @@ pub struct RunOpts {
     pub name: Option<String>,
     /// `--timeout`: the job's runtime limit; zero for none.
     pub timeout: Option<Duration>,
+    /// `--priority`: the job's class.
+    pub priority: Option<Priority>,
 }
 
 impl RunOpts {
@@ -74,12 +78,33 @@ impl RunOpts {
                 .ok()
         })
     }
+
+    /// The job's class (decision 19): `--priority`, else `PACE_PRIORITY`,
+    /// else the user's per-pattern defaults, else `normal`. A bad value of
+    /// `PACE_PRIORITY` is warned about and ignored.
+    pub fn class(&self, identity: &Identity, settings: &Settings) -> Class {
+        let env = std::env::var(PRIORITY_ENV)
+            .ok()
+            .filter(|t| !t.trim().is_empty())
+            .and_then(|text| {
+                let class = Priority::parse(&text);
+                if class.is_none() {
+                    msg::warn(format_args!(
+                        "{PRIORITY_ENV} ignored: `{text}` is not urgent, normal or bulk"
+                    ));
+                }
+                class
+            });
+        priority::choose(self.priority, env, identity, &settings.priority)
+    }
 }
 
 /// What history says about a job, worked out when it joins the queue.
 pub struct Plan {
     pub identity: Identity,
+    pub class: Class,
     pub mem: MemEstimate,
+    pub duration: Option<DurationEstimate>,
     pub limit: Limit,
 }
 
@@ -93,11 +118,15 @@ impl Plan {
             vec![]
         });
         let identity = opts.identity();
+        let class = opts.class(&identity, settings);
         let mem = estimate::expected_mem(&runs, &identity, opts.mem, settings);
+        let duration = estimate::expected_duration(&runs, &identity, settings);
         let limit = estimate::runtime_limit(&runs, &identity, opts.timeout(), settings);
         Plan {
             identity,
+            class,
             mem,
+            duration,
             limit,
         }
     }
@@ -116,7 +145,7 @@ impl Plan {
             rules: RULES,
             seq,
             state: State::Waiting,
-            priority: Priority::Normal,
+            priority: self.class.class,
             arrived_ms: now_ms,
             refreshed_ms: now_ms,
             started_ms: None,
@@ -128,6 +157,9 @@ impl Plan {
             root: None,
             measured_mem: None,
             runtime_limit_secs: self.limit.after.map(|d| d.as_secs().max(1)),
+            expected_duration_ms: self
+                .duration
+                .map(|d| u64::try_from(d.duration.as_millis()).unwrap_or(u64::MAX)),
             extra: Default::default(),
         }
     }
@@ -145,6 +177,20 @@ pub fn describe_mem(mem: &MemEstimate, settings: &Settings) -> String {
             tier.describe()
         ),
         MemFrom::Default => "the default for a job never seen".into(),
+    }
+}
+
+/// How `pace why` describes a job's expected duration.
+pub fn describe_duration(duration: Option<&DurationEstimate>) -> String {
+    match duration {
+        Some(d) => format!(
+            "{}, the median of {} recent success{} {}",
+            msg::duration(d.duration),
+            d.runs,
+            if d.runs == 1 { "" } else { "es" },
+            d.tier.describe()
+        ),
+        None => "unknown: no recorded success, so it follows those with one in its class".into(),
     }
 }
 
@@ -340,7 +386,7 @@ impl Queue<'_> {
             Ok(status) => child::exit_parts(status),
             Err(_) => (None, None),
         };
-        let run = Run {
+        let mut run = Run {
             ended_ms: now_ms(),
             id: plan.identity.clone(),
             duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
@@ -358,6 +404,10 @@ impl Queue<'_> {
         };
         match self.lock() {
             Ok(locked) => {
+                // The class as it stands on disk: `pace bump` changes it in
+                // the record, not in this copy.
+                locked.reload(&mut record);
+                run.priority = Some(record.priority);
                 if let Err(err) = history::append(&locked, &run, self.settings) {
                     msg::warn(format_args!("could not record the run in history ({err})"));
                 }
@@ -468,6 +518,8 @@ impl Queue<'_> {
         let mut lone_held_since: Option<u64> = None;
         loop {
             let locked = self.lock()?;
+            // Take in what `pace bump` changed since the last poll.
+            locked.reload(record);
             let records: Vec<Record> = locked
                 .entries(self.settings)?
                 .into_iter()
@@ -475,7 +527,7 @@ impl Queue<'_> {
                 .collect();
             let capacity = capacity::read().map_err(io::Error::other)?;
             let now = now_ms();
-            let why = match decide(&records, record, capacity, now, self.settings.stale_after()) {
+            let why = match decide(&records, record, capacity, now, self.settings) {
                 Decision::Wait(waiting) => {
                     lone_held_since = None;
                     Some(Why::Memory(waiting))
@@ -601,6 +653,18 @@ pub enum Why {
 impl Why {
     pub fn describe(&self) -> String {
         match self {
+            Why::Memory(Waiting {
+                starved: Some(starved),
+                ahead,
+                ..
+            }) => format!(
+                "fits, but would delay job {starved}, which has waited past the starvation limit{}",
+                match ahead {
+                    0 => String::new(),
+                    1 => "; 1 job ahead".to_string(),
+                    n => format!("; {n} jobs ahead"),
+                }
+            ),
             Why::Memory(why) => {
                 let running = match why.running {
                     1 => "1 running job".to_string(),

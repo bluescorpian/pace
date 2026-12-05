@@ -1,26 +1,36 @@
 //! The start decision: a pure function of the live records, a capacity
-//! reading and the clock.
+//! reading, the clock and the settings.
 //!
-//! Rules (spec decisions 7, 11 and 12a); the guards of decision 12, which
-//! can hold a job this would start, are in [`crate::guard`]:
+//! Rules (spec decisions 7, 11, 12a and 22); the order waiters are taken in
+//! (decisions 19 to 23) is [`crate::order`], and the guards of decision 12,
+//! which can hold a job this would start, are in [`crate::guard`]:
 //!
 //! - Memory free for new jobs is available memory minus what running jobs
 //!   have been promised and not yet grown into (their expected memory less
 //!   their last measured memory).
-//! - Waiters are considered in arrival order. Each one that fits is admitted
-//!   in turn and its memory reserved; one that does not fit is passed over,
-//!   so a job that fits may start ahead of one that does not.
+//! - Waiters are considered in order. Each one that fits is admitted in turn
+//!   and its memory reserved; one that does not fit is passed over, so a job
+//!   that fits may start ahead of one that does not (backfill).
 //! - With nothing running, the first waiter starts whatever its size.
+//! - Once a starved job (see [`crate::order::starved`]) is passed over, every
+//!   job after it starts only if it cannot delay it: either its expected
+//!   duration ends before the starved job could start, or its expected
+//!   memory, the starved job's and that of the others let past this way all
+//!   fit in what will be free once the jobs now running end. A job with no
+//!   expected duration can pass only the second test. When the starved job
+//!   could start is reckoned from the running jobs' expected ends; one whose
+//!   end is unknown, or past, is taken to end now, which errs towards the
+//!   starved job.
 //! - A waiter that has not refreshed its record within the staleness bound,
 //!   or that runs older rules than the deciding copy, is skipped.
 //!
 //! A copy admits only itself: it runs this to see whether its own job is
 //! among those admitted, and the others find out on their own next poll.
 
-use std::time::Duration;
-
 use crate::capacity::Capacity;
+use crate::order;
 use crate::record::{RULES, Record, State};
+use crate::settings::Settings;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
@@ -39,8 +49,105 @@ pub struct Waiting {
     pub free: i128,
     /// Jobs holding memory now: running, or orphaned with their root alive.
     pub running: usize,
-    /// Live waiters ahead of it in arrival order.
+    /// Live waiters ahead of it in the order.
     pub ahead: usize,
+    /// The starved job it would delay, when it fits but waits so as not to
+    /// (decision 22).
+    pub starved: Option<u64>,
+}
+
+/// A job holding memory, as the decision sees it: what it frees when it
+/// ends, and when it is expected to end (None: unknown).
+struct Holder {
+    frees: i128,
+    ends_ms: Option<u64>,
+}
+
+impl Holder {
+    fn running(record: &Record) -> Holder {
+        Holder {
+            // Its promise not yet grown into, and what it already uses.
+            frees: i128::from(record.expected_mem.max(record.measured_mem.unwrap_or(0))),
+            ends_ms: record
+                .started_ms
+                .zip(record.expected_duration_ms)
+                .map(|(start, length)| start.saturating_add(length)),
+        }
+    }
+
+    fn admitted(record: &Record, now_ms: u64) -> Holder {
+        Holder {
+            frees: i128::from(record.expected_mem),
+            ends_ms: record
+                .expected_duration_ms
+                .map(|length| now_ms.saturating_add(length)),
+        }
+    }
+}
+
+/// A starved job passed over, and what keeps later jobs from delaying it.
+struct Starved {
+    seq: u64,
+    need: i128,
+    /// What will be free once every job now holding memory ends.
+    drained: i128,
+    /// When it could start at the earliest, in ms since the Unix epoch.
+    could_start_ms: u64,
+    /// Memory of the jobs let past it because they fit beside it once the
+    /// running jobs end.
+    beside: i128,
+}
+
+impl Starved {
+    fn new(record: &Record, free: i128, holders: &[Holder], now_ms: u64) -> Starved {
+        let need = i128::from(record.expected_mem);
+        let drained = free + holders.iter().map(|h| h.frees).sum::<i128>();
+        let mut ends: Vec<(u64, i128)> = holders
+            .iter()
+            .map(|h| (h.ends_ms.map_or(now_ms, |end| end.max(now_ms)), h.frees))
+            .collect();
+        ends.sort_by_key(|&(end, _)| end);
+        let mut free = free;
+        let mut could_start_ms = now_ms;
+        for (end, frees) in ends {
+            if need <= free {
+                break;
+            }
+            free += frees;
+            could_start_ms = end;
+        }
+        Starved {
+            seq: record.seq,
+            need,
+            drained,
+            could_start_ms,
+            beside: 0,
+        }
+    }
+
+    /// How `record` can start without delaying this job; None if it cannot.
+    fn lets_pass(&self, record: &Record, now_ms: u64) -> Option<Pass> {
+        let ends_first = record
+            .expected_duration_ms
+            .is_some_and(|length| now_ms.saturating_add(length) <= self.could_start_ms);
+        if ends_first {
+            Some(Pass::EndsFirst)
+        } else if self.need + self.beside + i128::from(record.expected_mem) <= self.drained {
+            Some(Pass::Beside)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Pass {
+    /// Not after a starved job.
+    Free,
+    /// Ends before the starved job could start.
+    EndsFirst,
+    /// Fits beside the starved job once the running jobs end.
+    Beside,
 }
 
 /// Decides whether `me` may start now.
@@ -52,13 +159,13 @@ pub fn decide(
     me: &Record,
     capacity: Capacity,
     now_ms: u64,
-    stale_after: Duration,
+    settings: &Settings,
 ) -> Decision {
     let holding: Vec<&Record> = records
         .iter()
         .filter(|r| r.seq != me.seq && matches!(r.state, State::Running | State::Unknown))
         .collect();
-    let stale_ms = u64::try_from(stale_after.as_millis()).unwrap_or(u64::MAX);
+    let stale_ms = u64::try_from(settings.stale_after().as_millis()).unwrap_or(u64::MAX);
     let mut waiters: Vec<&Record> = records
         .iter()
         .filter(|r| r.seq != me.seq && r.state == State::Waiting)
@@ -66,17 +173,23 @@ pub fn decide(
         .filter(|r| now_ms.saturating_sub(r.refreshed_ms) <= stale_ms)
         .chain(std::iter::once(me))
         .collect();
-    waiters.sort_by_key(|r| r.seq);
+    order::sort(&mut waiters, now_ms, settings);
 
     let promised: i128 = holding
         .iter()
         .map(|r| i128::from(r.outstanding_mem()))
         .sum();
     let mut free = i128::from(capacity.available) - promised;
-    let mut running = holding.len();
+    let mut holders: Vec<Holder> = holding.iter().map(|r| Holder::running(r)).collect();
+    let mut starved: Option<Starved> = None;
     for (ahead, waiter) in waiters.iter().enumerate() {
         let need = i128::from(waiter.expected_mem);
-        let admitted = running == 0 || need <= free;
+        let fits = holders.is_empty() || need <= free;
+        let pass = match &starved {
+            None => Some(Pass::Free),
+            Some(s) => s.lets_pass(waiter, now_ms),
+        };
+        let admitted = fits && pass.is_some();
         if waiter.seq == me.seq {
             return if admitted {
                 Decision::Start
@@ -86,12 +199,18 @@ pub fn decide(
                     free,
                     running: holding.len(),
                     ahead,
+                    starved: starved.as_ref().filter(|_| fits).map(|s| s.seq),
                 })
             };
         }
         if admitted {
+            if let (Some(s), Some(Pass::Beside)) = (&mut starved, pass) {
+                s.beside += need;
+            }
             free -= need;
-            running += 1;
+            holders.push(Holder::admitted(waiter, now_ms));
+        } else if starved.is_none() && order::starved(waiter, now_ms, settings) {
+            starved = Some(Starved::new(waiter, free, &holders, now_ms));
         }
     }
     unreachable!("`me` is always among the waiters")

@@ -2,10 +2,12 @@
 //!
 //! The design is in `docs/design/spec.md`. The start decision is
 //! [`decide::decide`], a pure function of the live records and a capacity
-//! reading, followed by [`guard::check`]; what a job is expected to need and
-//! how long it may run come from [`estimate`], pure functions of its recorded
-//! runs. Everything else gathers their inputs and acts on their answers.
+//! reading that takes waiters in the order [`order`] gives, followed by
+//! [`guard::check`]; what a job is expected to need, how long it is expected
+//! to run and how long it may run come from [`estimate`], pure functions of
+//! its recorded runs. Everything else gathers their inputs and acts on their answers.
 
+pub mod bump;
 pub mod capacity;
 pub mod child;
 pub mod cli;
@@ -18,7 +20,9 @@ pub mod identity;
 pub mod init;
 pub mod measure;
 pub mod msg;
+pub mod order;
 pub mod paths;
+pub mod priority;
 pub mod record;
 pub mod run;
 pub mod settings;

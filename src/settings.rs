@@ -14,6 +14,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::priority::Pattern;
+use crate::record::Priority;
 use crate::size::ByteSize;
 
 /// The settings file's name inside the state directory.
@@ -146,6 +148,40 @@ pub struct Settings {
     /// Windows has no polite signal for a process tree, so it kills at once.
     /// Starting value 10.
     pub stop_grace_secs: u64,
+
+    /// A waiting job rises one priority class for every this many seconds it
+    /// has waited since it arrived, up to `urgent` (decision 21), so that
+    /// `bulk` work is not held back for good by a stream of `normal` work.
+    /// Counted from arrival even after `pace bump`: a job lowered by hand
+    /// keeps the rise it has earned. 0 turns aging off. Starting value 600.
+    pub aging_secs: u64,
+
+    /// A job that has waited this many seconds since it arrived goes to the
+    /// head of the order whatever its class or length, and another job starts
+    /// only if it cannot delay it (decision 22), so that a large job cannot
+    /// be passed by smaller ones for ever. 0 turns the limit off. Starting
+    /// value 1800: twice the median wait project-a's first-in-first-out
+    /// queue recorded (docs/design/research/session-workload.md).
+    pub starvation_secs: u64,
+
+    /// A job whose recorded runs show it this short (the median of its recent
+    /// successes, in seconds) and no larger than `fast_lane_mem` starts ahead
+    /// of the queue (decision 23); memory reservation and the guards still
+    /// apply. Starting value 60: narrowed gates typically take 20 to 60 s,
+    /// and those were what waited behind hour-long runs
+    /// (docs/design/research/existing-queues.md).
+    pub fast_lane_secs: u64,
+
+    /// The largest expected memory, from recorded runs, of a job in the fast
+    /// lane (see `fast_lane_secs`). Starting value 1 GiB: a quarter of the
+    /// default guess, small enough that letting such jobs past costs a large
+    /// one little.
+    pub fast_lane_mem: ByteSize,
+
+    /// Per-pattern default priority classes (decision 19), tried in order;
+    /// see [`crate::priority`] for the pattern syntax. `--priority` and
+    /// `PACE_PRIORITY` take precedence. Starting value: none.
+    pub priority: Vec<Pattern>,
 }
 
 impl Default for Settings {
@@ -170,6 +206,11 @@ impl Default for Settings {
             limit_floor_secs: 600,
             limit_ceiling_secs: 3 * 3600,
             stop_grace_secs: 10,
+            aging_secs: 600,
+            starvation_secs: 1800,
+            fast_lane_secs: 60,
+            fast_lane_mem: ByteSize(1 << 30),
+            priority: vec![],
         }
     }
 }
@@ -201,6 +242,16 @@ impl Settings {
 
     pub fn stop_grace(&self) -> Duration {
         Duration::from_secs(self.stop_grace_secs)
+    }
+
+    /// None: aging is off.
+    pub fn aging(&self) -> Option<Duration> {
+        (self.aging_secs > 0).then(|| Duration::from_secs(self.aging_secs))
+    }
+
+    /// None: there is no starvation limit.
+    pub fn starvation(&self) -> Option<Duration> {
+        (self.starvation_secs > 0).then(|| Duration::from_secs(self.starvation_secs))
     }
 
     /// Reads the settings file in `dir`. A missing file gives the starting
@@ -249,6 +300,18 @@ impl Settings {
                 Settings::default()
             }
         };
+        for pattern in settings
+            .priority
+            .iter()
+            .filter(|p| p.class == Priority::Unknown)
+        {
+            warnings.push(format!(
+                "{}: the priority pattern `{}` names no class this version knows (urgent, \
+                 normal or bulk); ignored",
+                path.display(),
+                pattern.pattern
+            ));
+        }
         (settings, warnings)
     }
 }

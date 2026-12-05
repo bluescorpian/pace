@@ -29,8 +29,9 @@ use std::process::ExitCode;
 
 use std::time::Duration;
 
+use crate::record::Priority;
 use crate::run::{self, RunOpts};
-use crate::{duration, history, init, msg, size, status, why};
+use crate::{bump, duration, history, init, msg, size, status, why};
 
 const USAGE: &str = "\
 Usage: pace [OPTIONS] [--] COMMAND [ARGS...]
@@ -38,6 +39,7 @@ Usage: pace [OPTIONS] [--] COMMAND [ARGS...]
        pace init [--force] sh|cmd|node [PATH]
        pace why [OPTIONS] [--] COMMAND [ARGS...]
        pace history
+       pace bump JOB [urgent|normal|bulk]
 
 Runs COMMAND once the machine has memory for it, queueing it behind other
 heavy commands until then. The command's exit status, stdin, stdout and
@@ -48,6 +50,11 @@ Options:
                  (default: learned from its recorded runs, else 4G)
   --name NAME    the name history knows the command by, in place of its
                  command line
+  --priority CLASS
+                 urgent, normal or bulk (default: PACE_PRIORITY, else the
+                 first matching [[priority]] pattern in config.toml, else
+                 normal); a waiting job rises a class every aging_secs
+                 (config.toml)
   --timeout DUR  stop the command after DUR, e.g. 90s, 15m or 2h, exiting
                  124; 0 for no limit (default: from its recorded runs)
   -h, --help     show this help
@@ -61,16 +68,15 @@ Commands:
   init           write a repo shim for heavy steps (`pace init --help`)
   why            say what COMMAND would wait on now, starting nothing
   history        list recorded runs
+  bump           change a waiting job's class (default urgent), so that
+                 urgent work goes past
 
 Environment:
   PACE_DIR       state directory (default: the OS's per-user state directory)
   PACE_CAPACITY  replace the memory reading: AVAILABLE/TOTAL, e.g. 6G/16G
   PACE_TIMEOUT   the default for --timeout
+  PACE_PRIORITY  the default for --priority
 ";
-
-/// Subcommands of later versions. They already take precedence over a
-/// command of the same name, so that adding them changes nothing.
-const RESERVED: [&str; 1] = ["bump"];
 
 /// Flags that take a separate value: `--mem` and those later slices add
 /// (`--name`, decision 13; `--priority`, decision 19; `--timeout`, decision
@@ -85,6 +91,7 @@ enum Invocation {
     Init(Result<init::Opts, String>),
     Why(RunOpts),
     History,
+    Bump(bump::Opts),
     Help,
     Version,
 }
@@ -102,6 +109,7 @@ pub fn main() -> ExitCode {
         Ok(Invocation::Init(opts)) => init::init(opts),
         Ok(Invocation::Why(opts)) => report("why", why::why(&opts)),
         Ok(Invocation::History) => report("history", history::print()),
+        Ok(Invocation::Bump(opts)) => report("bump", bump::bump(&opts)),
         Ok(Invocation::Help) => {
             print!("{USAGE}");
             ExitCode::SUCCESS
@@ -162,10 +170,11 @@ fn parse(args: Vec<OsString>, warnings: &mut Vec<String>) -> Result<Invocation, 
                 other => other,
             };
         }
-        Some(text) if RESERVED.contains(&text) => {
-            return Err(format!(
-                "`pace {text}` is not in this version; to run a command named {text}, use `pace -- {text}`"
-            ));
+        Some("bump") => {
+            args.next();
+            return bump::parse(args.collect())
+                .map(Invocation::Bump)
+                .map_err(|err| format!("bump: {err}"));
         }
         _ => {}
     }
@@ -178,6 +187,7 @@ struct Flags {
     mem: Option<u64>,
     name: Option<String>,
     timeout: Option<Duration>,
+    priority: Option<Priority>,
 }
 
 /// Parses the run form: flags, then the command.
@@ -224,6 +234,12 @@ fn flag(name: &str, value: &str, flags: &mut Flags, warnings: &mut Vec<String>) 
         },
         "--name" if value.trim().is_empty() => warnings.push("--name ignored: empty".into()),
         "--name" => flags.name = Some(value.to_string()),
+        "--priority" => match Priority::parse(value) {
+            Some(class) => flags.priority = Some(class),
+            None => warnings.push(format!(
+                "--priority ignored: `{value}` is not urgent, normal or bulk"
+            )),
+        },
         "--timeout" => match duration::parse(value) {
             Ok(timeout) => flags.timeout = Some(timeout),
             Err(err) => warnings.push(format!("--timeout ignored: {err}")),
@@ -244,5 +260,6 @@ fn command(command: Vec<OsString>, flags: Flags) -> Result<Invocation, String> {
         mem: flags.mem,
         name: flags.name,
         timeout: flags.timeout,
+        priority: flags.priority,
     }))
 }
