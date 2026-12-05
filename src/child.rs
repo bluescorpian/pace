@@ -16,10 +16,9 @@
 //!   interactive shell starts in the background, so the child gets its own
 //!   group; a later `fg` hands the terminal to the wrapper's group only, and
 //!   a child that then reads the terminal is stopped (SIGTTIN) and stays
-//!   stopped, with the wrapper waiting on it; Ctrl-C cannot end it either,
-//!   since a stopped process holds the signal until continued, and a
-//!   continued one stops again at its next read. Only SIGKILL to the
-//!   child's process group ends it.
+//!   stopped, with the wrapper waiting on it. Ctrl-C still ends it: the
+//!   wrapper passes the signal to the child's group and then continues the
+//!   group, since a stopped process would hold the signal until continued.
 //!   Not fixed: following the terminal would mean moving the child's group
 //!   into the foreground on every `fg` and relaying Ctrl-Z back to the
 //!   shell, a job-control proxy; sharing the group whenever stdin is a
@@ -88,6 +87,7 @@ impl Job {
 
     /// Waits for the child, passing signals on meanwhile.
     pub fn wait(mut self) -> io::Result<ExitStatus> {
+        os::exited(&self.child);
         let status = self.child.wait();
         os::finish(self.os);
         status

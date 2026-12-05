@@ -85,6 +85,9 @@ pub fn spawn(mut cmd: Command) -> io::Result<(Child, JobState)> {
     Ok((child, JobState { _job: job }))
 }
 
+/// Nothing to do before the child is reaped on Windows.
+pub fn exited(_child: &Child) {}
+
 /// Lifts the kill-on-close limit and closes the job (see [`JobObject`]'s
 /// `Drop`).
 pub fn finish(state: JobState) {

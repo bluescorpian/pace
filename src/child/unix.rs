@@ -6,7 +6,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+use signal_hook::consts::signal::{SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 /// A termination signal received while no child was running; 0 for none.
@@ -36,8 +36,7 @@ fn deliver(signal: i32) {
         // may also have looked for a pending signal already.
         forward_pending();
     } else if target < 0 || signal == SIGTERM {
-        // SAFETY: kill has no memory-safety preconditions.
-        unsafe { libc::kill(target, signal) };
+        send(target, signal);
     }
     // Otherwise the child shares the terminal's foreground group and the
     // terminal sent it the same signal already.
@@ -55,8 +54,20 @@ fn forward_pending() {
     }
     let signal = PENDING.swap(0, Ordering::SeqCst);
     if signal != 0 {
-        // SAFETY: kill has no memory-safety preconditions.
-        unsafe { libc::kill(target, signal) };
+        send(target, signal);
+    }
+}
+
+/// Sends `signal` to `target` (see [`TARGET`]). A child that leads its own
+/// group is continued afterwards: if it was stopped, for instance by
+/// reading the terminal after `pace cmd &` and `fg` (see the parent
+/// module), it would otherwise hold the signal until continued.
+fn send(target: i32, signal: i32) {
+    // SAFETY: kill has no memory-safety preconditions.
+    unsafe { libc::kill(target, signal) };
+    if target < 0 {
+        // SAFETY: as above.
+        unsafe { libc::kill(target, SIGCONT) };
     }
 }
 
@@ -85,6 +96,25 @@ pub fn spawn(mut cmd: Command) -> io::Result<(Child, JobState)> {
     // A signal that arrived between the caller's last check and now.
     forward_pending();
     Ok((child, JobState))
+}
+
+/// Waits until the child has exited, without reaping it, then stops passing
+/// signals on. Until the child is reaped its pid, and so its group id, cannot
+/// be reused, so a signal arriving after this is never sent to a stranger.
+pub fn exited(child: &Child) {
+    let pid: libc::id_t = child.id();
+    loop {
+        // SAFETY: zeroed is a valid siginfo_t for waitid to fill.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a valid siginfo_t; WNOWAIT leaves the child
+        // waitable for `Child::wait`.
+        let rc =
+            unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
+        if rc == 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            break;
+        }
+    }
+    TARGET.store(0, Ordering::SeqCst);
 }
 
 pub fn finish(_state: JobState) {}
