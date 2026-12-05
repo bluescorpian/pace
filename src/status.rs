@@ -22,7 +22,7 @@ pub fn status() -> Result<(), String> {
     }
     let entries = store
         .lock(settings.lock_timeout())
-        .and_then(|locked| locked.entries(settings.default_mem.0))
+        .and_then(|locked| locked.entries(&settings))
         .map_err(|err| err.to_string())?;
     let now = now_ms();
     let stale_ms = u64::try_from(settings.stale_after().as_millis()).unwrap_or(u64::MAX);

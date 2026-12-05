@@ -10,13 +10,19 @@
 //! <dir>/config.toml      settings (optional)
 //! <dir>/jobs/<seq>.json  a job's record
 //! <dir>/jobs/<seq>.lock  held by the job's wrapper for its whole life (decision 6)
+//! <dir>/jobs/<seq>.unknown  when checks of an orphaned job's root began to be
+//!                        inconclusive, in ms since the Unix epoch; written
+//!                        by peers, so that the job's record stays its
+//!                        wrapper's alone
 //! ```
 //!
 //! Liveness comes from the kernel: a wrapper holds an exclusive lock on its
 //! job's lock file through a handle its child does not inherit (the standard
 //! library opens files close-on-exec on Unix and non-inheritable on Windows),
 //! so the lock is free exactly when the wrapper is gone. A record whose lock
-//! is free is kept only while its job's root process is alive (decision 9).
+//! is free is kept only while its job's root process is alive (decision 9),
+//! or for a bounded time while the OS will not say whether it is (the
+//! `unknown_root_grace_secs` setting).
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
@@ -24,8 +30,9 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::record::{MemSource, Priority, ProcId, Record, State};
-use crate::sys;
+use crate::record::{MemSource, Priority, ProcId, Record, State, now_ms};
+use crate::settings::Settings;
+use crate::sys::{self, Liveness};
 
 pub struct Store {
     dir: PathBuf,
@@ -125,6 +132,10 @@ impl Store {
     fn lock_path(&self, seq: u64) -> PathBuf {
         self.jobs.join(format!("{seq}.lock"))
     }
+
+    fn unknown_path(&self, seq: u64) -> PathBuf {
+        self.jobs.join(format!("{seq}.unknown"))
+    }
 }
 
 impl Locked<'_> {
@@ -132,9 +143,9 @@ impl Locked<'_> {
     ///
     /// A record that cannot be parsed but whose wrapper is alive (written by
     /// a newer, incompatible version, say) is reported as a job of unknown
-    /// state holding `unreadable_mem`, so that it is counted rather than
-    /// ignored.
-    pub fn entries(&self, unreadable_mem: u64) -> io::Result<Vec<Entry>> {
+    /// state holding the `default_mem` setting, so that it is counted rather
+    /// than ignored.
+    pub fn entries(&self, settings: &Settings) -> io::Result<Vec<Entry>> {
         let mut entries = vec![];
         for item in fs::read_dir(&self.store.jobs)? {
             let path = item?.path();
@@ -153,8 +164,8 @@ impl Locked<'_> {
             else {
                 continue;
             };
-            if let Some((record, owner)) = self.check(seq)? {
-                let record = record.unwrap_or_else(|| unreadable(seq, unreadable_mem));
+            if let Some((record, owner)) = self.check(seq, settings)? {
+                let record = record.unwrap_or_else(|| unreadable(seq, settings.default_mem.0));
                 entries.push(Entry { record, owner });
             }
         }
@@ -164,21 +175,24 @@ impl Locked<'_> {
 
     /// The live job with sequence number `seq`, if there is one and its
     /// record can be read.
-    pub fn find(&self, seq: u64) -> io::Result<Option<Entry>> {
-        Ok(match self.check(seq)? {
+    pub fn find(&self, seq: u64, settings: &Settings) -> io::Result<Option<Entry>> {
+        Ok(match self.check(seq, settings)? {
             Some((Some(record), owner)) => Some(Entry { record, owner }),
             _ => None,
         })
     }
 
     /// Reads job `seq` and decides whether it is alive, removing it if not.
-    fn check(&self, seq: u64) -> io::Result<Option<(Option<Record>, Owner)>> {
+    fn check(&self, seq: u64, settings: &Settings) -> io::Result<Option<(Option<Record>, Owner)>> {
         let record = self.read(seq);
         let wrapper_alive = self.lock_held(seq)?;
         let alive = match (record, wrapper_alive) {
             (record, true) => Some((record, Owner::Wrapper)),
             (Some(record), false) => match record.root {
-                Some(root) if record.state != State::Waiting && sys::is_alive(root) => {
+                Some(root)
+                    if record.state != State::Waiting
+                        && self.root_alive(seq, root, settings.unknown_root_grace()) =>
+                {
                     Some((Some(record), Owner::Orphan))
                 }
                 _ => None,
@@ -188,8 +202,41 @@ impl Locked<'_> {
         if alive.is_none() {
             let _ = fs::remove_file(self.store.record_path(seq));
             let _ = fs::remove_file(self.store.lock_path(seq));
+            let _ = fs::remove_file(self.store.unknown_path(seq));
         }
         Ok(alive)
+    }
+
+    /// Whether orphaned job `seq`'s root process still runs. Inconclusive
+    /// checks count as running until `grace` has passed since the first of an
+    /// unbroken run of them, then as gone.
+    fn root_alive(&self, seq: u64, root: ProcId, grace: Duration) -> bool {
+        let marker = self.store.unknown_path(seq);
+        match sys::liveness(root) {
+            Liveness::Alive => {
+                let _ = fs::remove_file(&marker);
+                true
+            }
+            Liveness::Gone => false,
+            Liveness::Unknown => {
+                let now = now_ms();
+                let since = fs::read_to_string(&marker)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<u64>().ok());
+                match since {
+                    Some(since) => {
+                        let grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+                        now.saturating_sub(since) <= grace_ms
+                    }
+                    None => {
+                        // If this cannot be written, the next check tries
+                        // again; the job stays counted meanwhile.
+                        let _ = write_atomic(&marker, format!("{now}\n").as_bytes());
+                        true
+                    }
+                }
+            }
+        }
     }
 
     /// Whether job `seq`'s wrapper still holds its lock.

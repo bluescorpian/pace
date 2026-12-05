@@ -50,9 +50,16 @@ pub fn process(pid: u32) -> Probe {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
         // OpenProcess reports a pid with no process as an invalid parameter.
+        // Any other failure (access denied, typically: another user's or a
+        // protected process) says nothing either way, but a Toolhelp
+        // snapshot lists every process without opening it, so a pid absent
+        // from it is gone.
         return match io::Error::last_os_error().raw_os_error() {
             Some(code) if code as u32 == ERROR_INVALID_PARAMETER => Probe::Gone,
-            _ => Probe::Unknown,
+            _ => match parents() {
+                Some(parents) if !parents.contains_key(&pid) => Probe::Gone,
+                _ => Probe::Unknown,
+            },
         };
     }
     let handle = Owned(handle);
@@ -79,13 +86,14 @@ pub fn process(pid: u32) -> Probe {
     Probe::Alive { start }
 }
 
-/// Every process's parent pid, from one Toolhelp snapshot.
-fn parents() -> HashMap<u32, u32> {
+/// Every process's parent pid, from one Toolhelp snapshot; None if the
+/// snapshot cannot be taken.
+fn parents() -> Option<HashMap<u32, u32>> {
     let mut map = HashMap::new();
     // SAFETY: plain call; INVALID_HANDLE_VALUE means failure.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
-        return map;
+        return None;
     }
     let snapshot = Owned(snapshot);
     let mut entry = PROCESSENTRY32W {
@@ -99,11 +107,11 @@ fn parents() -> HashMap<u32, u32> {
         // SAFETY: as above.
         more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
     }
-    map
+    Some(map)
 }
 
 pub fn ancestors() -> Vec<ProcId> {
-    let parents = parents();
+    let parents = parents().unwrap_or_default();
     let mut found = vec![];
     let mut pid = std::process::id();
     let Probe::Alive {

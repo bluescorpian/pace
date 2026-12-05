@@ -126,12 +126,12 @@ impl Queue<'_> {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok());
         if let Some(seq) = marked
-            && locked.find(seq)?.is_some()
+            && locked.find(seq, self.settings)?.is_some()
         {
             return Ok(true);
         }
         let roots: Vec<ProcId> = locked
-            .entries(self.settings.default_mem.0)?
+            .entries(self.settings)?
             .into_iter()
             .filter_map(|e| e.record.root)
             .collect();
@@ -216,7 +216,7 @@ impl Queue<'_> {
         loop {
             let locked = self.lock()?;
             let records: Vec<Record> = locked
-                .entries(self.settings.default_mem.0)?
+                .entries(self.settings)?
                 .into_iter()
                 .map(|e| e.record)
                 .collect();

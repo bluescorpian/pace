@@ -30,8 +30,9 @@ pub enum Probe {
     Gone,
     /// A live process, with its start time (see [`ProcId::start`]).
     Alive { start: u64 },
-    /// The OS would not say. Callers treat this as alive: a job is never
-    /// reaped on an inconclusive check.
+    /// The OS would not say. A job is never reaped on one inconclusive
+    /// check; see the `unknown_root_grace_secs` setting for how long they
+    /// may go on.
     Unknown,
 }
 
@@ -62,14 +63,28 @@ pub fn current() -> io::Result<ProcId> {
     }
 }
 
-/// Whether `id` is still running: same pid, same start time, not a zombie.
-/// An inconclusive check counts as running.
-pub fn is_alive(id: ProcId) -> bool {
+/// Whether a known process is still running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Liveness {
+    /// Same pid, same start time, not a zombie.
+    Alive,
+    Gone,
+    /// The OS would not say.
+    Unknown,
+}
+
+pub fn liveness(id: ProcId) -> Liveness {
     match os::process(id.pid) {
-        Probe::Gone => false,
-        Probe::Alive { start } => start == id.start,
-        Probe::Unknown => true,
+        Probe::Gone => Liveness::Gone,
+        Probe::Alive { start } if start == id.start => Liveness::Alive,
+        Probe::Alive { .. } => Liveness::Gone,
+        Probe::Unknown => Liveness::Unknown,
     }
+}
+
+/// Whether `id` is still running, an inconclusive check counting as running.
+pub fn is_alive(id: ProcId) -> bool {
+    liveness(id) != Liveness::Gone
 }
 
 /// The calling process's ancestors, nearest first, as far up as the OS

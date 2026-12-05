@@ -51,6 +51,16 @@ pub struct Settings {
     /// a wait this long means a peer is stuck while holding it. Starting
     /// value 10.
     pub lock_timeout_secs: u64,
+
+    /// How long, in seconds, a job whose wrapper is gone goes on being
+    /// counted while every check of its root process is inconclusive (the OS
+    /// will not say whether that pid still runs, or with what start time).
+    /// The root was the user's own process, which the user can query; an
+    /// answer that stays inconclusive most likely means the pid now belongs
+    /// to someone else's process, and counting it would pin the job's memory
+    /// until the pid is freed, perhaps until reboot. Starting value 60:
+    /// dozens of peer checks, enough to ride out a transient failure.
+    pub unknown_root_grace_secs: u64,
 }
 
 impl Default for Settings {
@@ -61,6 +71,7 @@ impl Default for Settings {
             stale_after_secs: 30,
             notice_interval_secs: 60,
             lock_timeout_secs: 10,
+            unknown_root_grace_secs: 60,
         }
     }
 }
@@ -80,6 +91,10 @@ impl Settings {
 
     pub fn lock_timeout(&self) -> Duration {
         Duration::from_secs(self.lock_timeout_secs)
+    }
+
+    pub fn unknown_root_grace(&self) -> Duration {
+        Duration::from_secs(self.unknown_root_grace_secs)
     }
 
     /// Reads the settings file in `dir`. A missing file gives the starting
