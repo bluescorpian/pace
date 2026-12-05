@@ -298,6 +298,30 @@ const SCRIPT_RUNNERS: [&str; 4] = ["npm", "pnpm", "yarn", "bun"];
 /// past launchers. `npx vitest run` and `timeout 600 vitest run` both give
 /// `vitest run`; `pnpm run test` and `pnpm test` both give `pnpm test`.
 pub fn program_key(command: &[String]) -> String {
+    let rest = without_launchers(command);
+    let Some((first, after)) = rest.split_first() else {
+        return String::new();
+    };
+    let program = program_name(first);
+    let mut words = after
+        .iter()
+        .filter(|a| !a.starts_with('-') && !a.starts_with('+'));
+    let mut sub = words.next().cloned();
+    if SCRIPT_RUNNERS.contains(&program.as_str())
+        && matches!(sub.as_deref(), Some("run" | "run-script"))
+    {
+        sub = words.next().cloned();
+    }
+    match sub {
+        Some(sub) => format!("{program} {sub}"),
+        None => program,
+    }
+}
+
+/// The command a line runs once the launchers in front of it are skipped:
+/// `timeout 120 pnpm test` and `npx -p x vitest run` give `pnpm test` and
+/// `vitest run`. A launcher whose command cannot be found is kept.
+pub fn without_launchers(command: &[String]) -> &[String] {
     let mut rest = command;
     'outer: while let Some((first, after)) = rest.split_first() {
         let program = program_name(first);
@@ -318,23 +342,7 @@ pub fn program_key(command: &[String]) -> String {
         }
         break;
     }
-    let Some((first, after)) = rest.split_first() else {
-        return String::new();
-    };
-    let program = program_name(first);
-    let mut words = after
-        .iter()
-        .filter(|a| !a.starts_with('-') && !a.starts_with('+'));
-    let mut sub = words.next().cloned();
-    if SCRIPT_RUNNERS.contains(&program.as_str())
-        && matches!(sub.as_deref(), Some("run" | "run-script"))
-    {
-        sub = words.next().cloned();
-    }
-    match sub {
-        Some(sub) => format!("{program} {sub}"),
-        None => program,
-    }
+    rest
 }
 
 /// Skips a launcher's own arguments; None if the command cannot be found.
