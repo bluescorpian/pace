@@ -38,6 +38,16 @@ use crate::sys;
 /// worktree's environment can set; the flag wins.
 pub const TIMEOUT_ENV: &str = "PACE_TIMEOUT";
 
+/// `PACE=0` turns the tool off (decision 29): the command runs directly, as
+/// if pace were not there. The repo shims (src/shim) and the Claude Code mod
+/// (claude-code/) test the same exact value.
+pub const OFF_ENV: &str = "PACE";
+
+/// Whether `PACE=0` is set.
+pub fn is_off() -> bool {
+    std::env::var_os(OFF_ENV).is_some_and(|v| v == "0")
+}
+
 /// The exit status of a job stopped for passing its runtime limit, as
 /// `timeout(1)` uses.
 pub const TIMED_OUT: i32 = 124;
@@ -276,6 +286,9 @@ pub fn describe_limit(limit: &Limit, settings: &Settings) -> String {
 }
 
 pub fn run(opts: RunOpts) -> ! {
+    if is_off() {
+        child::run_direct(&opts.command)
+    }
     let failed = |err: String| -> ! {
         msg::warn(format_args!(
             "scheduling failed ({err}); running the command unqueued"

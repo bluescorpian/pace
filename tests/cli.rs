@@ -351,6 +351,43 @@ fn a_job_started_inside_another_runs_at_once_and_records_nothing() {
     assert_eq!(status_rows(&text(&out.stdout)), 1, "{}", text(&out.stdout));
 }
 
+#[test]
+fn pace_0_runs_the_command_directly_and_any_other_value_changes_nothing() {
+    // The held job takes 4G of 6G, so a second 4G job would queue.
+    let dir = state("off");
+    let work = scratch("off-work");
+    let outer = held(&dir, &work, "a", "4G");
+
+    let out = run(pace(&dir, "6G/16G")
+        .env("PACE", "0")
+        .args(["--mem", "4G", PACE, "status"]));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        !text(&out.stderr).contains("queued"),
+        "{}",
+        text(&out.stderr)
+    );
+    // The listing shows only the held job: the command is not in the queue.
+    assert_eq!(status_rows(&text(&out.stdout)), 1, "{}", text(&out.stdout));
+
+    let other = pace(&dir, "6G/16G")
+        .env("PACE", "1")
+        .args(["--mem", "4G", PACE, "--version"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for("PACE=1 job to queue", || jobs(&dir) == 2);
+    release(&work, "a");
+    assert!(finish(outer).status.success());
+    assert!(finish(other).status.success());
+
+    let listing = text(&run(pace(&dir, "6G/16G").arg("history")).stdout);
+    assert!(listing.contains("--version"), "{listing}");
+    assert!(!listing.contains("status"), "{listing}");
+}
+
 /// Whether process `pid` still exists.
 fn exists(pid: u32) -> bool {
     #[cfg(unix)]

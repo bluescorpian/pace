@@ -39,6 +39,8 @@
             (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml)
             pkgs.actionlint
             pkgs.shellcheck
+            # Runs the mod's line.ts tests; 22.18+ strips TypeScript types.
+            pkgs.nodejs_22
           ];
         };
       });

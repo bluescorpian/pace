@@ -71,6 +71,7 @@ Commands:
                  urgent work goes past
 
 Environment:
+  PACE=0         run the command directly, unscheduled
   PACE_DIR       state directory (default: the OS's per-user state directory)
   PACE_CAPACITY  replace the memory reading: AVAILABLE/TOTAL, e.g. 6G/16G
   PACE_TIMEOUT   the default for --timeout

@@ -179,7 +179,7 @@ impl Job {
 }
 
 /// Runs `command` with no queueing and no record, ending the way it ends:
-/// for nested calls and when scheduling has failed.
+/// for nested calls, when scheduling has failed, and under `PACE=0`.
 pub fn run_direct(command: &[OsString]) -> ! {
     let mut cmd = Command::new(os::resolve(&command[0]));
     cmd.args(&command[1..]);
