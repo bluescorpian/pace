@@ -119,7 +119,9 @@ pub struct Settings {
     pub lone_hold_secs: u64,
 
     /// A job is stopped once it has run this many times longer than its
-    /// command's longest recorded success (decision 24). Starting value 5:
+    /// command's longest recorded success, or than its longest run stopped
+    /// at a limit (decision 24; see `estimate::runtime_limit`). Starting
+    /// value 5:
     /// a command's length varies with the machine's load and with what
     /// changed, and stopping a run that would have passed costs a whole
     /// rerun.
@@ -132,8 +134,9 @@ pub struct Settings {
 
     /// The runtime limit, in seconds, of a command with no recorded success
     /// in this repository (decision 24): generous, since nothing is known
-    /// about it. Starting value 10800 (three hours); `--timeout` sets a
-    /// longer one.
+    /// about it. Starting value 10800 (three hours). Each run stopped at it
+    /// raises the next limit `limit_factor`-fold; `--timeout` sets one
+    /// directly.
     pub limit_ceiling_secs: u64,
 
     /// When a job is stopped for passing its runtime limit, how long its

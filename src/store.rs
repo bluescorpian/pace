@@ -317,6 +317,19 @@ impl Locked<'_> {
         write_atomic(&self.store.record_path(record.seq), &text)
     }
 
+    /// Changes some fields of the caller's own job record: applies `change`
+    /// to `mine`, the caller's copy, and to the record as it is on disk now,
+    /// and writes the latter back. Fields other copies of the tool changed
+    /// meanwhile (`pace bump`, decision 19) are kept; writing `mine` whole
+    /// would undo them. `mine` stands in when the record on disk cannot be
+    /// read.
+    pub fn update(&self, mine: &mut Record, change: impl Fn(&mut Record)) -> io::Result<()> {
+        change(mine);
+        let mut current = self.read(mine.seq).unwrap_or_else(|| mine.clone());
+        change(&mut current);
+        self.write(&current)
+    }
+
     /// Leaves the queue: removes the record, then releases and removes the
     /// job's lock.
     pub fn remove(&self, job: Job) {

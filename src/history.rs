@@ -2,6 +2,12 @@
 //! this machine in `<dir>/history.jsonl`, one JSON object per line, readable
 //! only by its user (command lines can carry secrets).
 //!
+//! The file belongs to one account. A second account sharing the state
+//! directory (spec, Risks: two accounts on one machine) cannot read it: each
+//! of its runs is still queued, warns that history cannot be read or
+//! written, and is estimated as never seen. Privacy wins over sharing
+//! estimates here; one history file per account would let both keep theirs.
+//!
 //! Runs follow the compatibility rules at the top of [`crate::record`]: every
 //! field but the few every version writes is optional, and a reader ignores
 //! fields it does not know. Lines are kept as written when the file is
@@ -63,6 +69,11 @@ impl Run {
     /// Exited 0 and was not stopped.
     pub fn succeeded(&self) -> bool {
         self.exit_code == Some(0) && self.timed_out != Some(true)
+    }
+
+    /// Stopped by the tool for passing its runtime limit.
+    pub fn stopped(&self) -> bool {
+        self.timed_out == Some(true)
     }
 
     /// A run that failed within `fast_failure_secs`: recorded, but it feeds
@@ -153,16 +164,25 @@ fn compact(lines: &[String], settings: &Settings) -> Vec<String> {
         .collect()
 }
 
+/// Opens a history file for writing, readable only by its owner: created
+/// with mode 0600, and an existing file this user owns is tightened to it
+/// (one written before the mode was set, or widened by hand).
 #[cfg(unix)]
 fn private_file(path: &Path, append: bool) -> io::Result<fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    OpenOptions::new()
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let file = OpenOptions::new()
         .create(true)
         .append(append)
         .write(true)
         .truncate(!append)
         .mode(0o600)
-        .open(path)
+        .open(path)?;
+    let meta = file.metadata()?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 != 0 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
 }
 
 /// On Windows the file inherits the per-user state directory's access list.

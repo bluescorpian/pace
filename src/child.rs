@@ -98,7 +98,6 @@ pub fn spawn(command: &[OsString], seq: u64) -> io::Result<Job> {
 /// Measures a running job's process tree and stops it. Valid until the
 /// job's `before_reap` step (see [`Job::wait`]) returns; it must not be used
 /// after that, when the child's pid may be reused.
-#[derive(Clone, Copy)]
 pub struct Monitor(os::Monitor);
 
 impl Monitor {
@@ -111,6 +110,11 @@ impl Monitor {
     /// Windows has no polite request for a tree and always kills.
     pub fn stop(&self, force: bool) {
         self.0.stop(force)
+    }
+
+    /// Whether the job's root process has exited.
+    pub fn exited(&self) -> bool {
+        self.0.exited()
     }
 }
 

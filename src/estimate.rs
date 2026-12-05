@@ -97,10 +97,19 @@ pub fn percentile(values: &[u64], p: u32) -> Option<u64> {
 pub enum LimitFrom {
     /// `--timeout` or `PACE_TIMEOUT`.
     Flag,
-    /// `limit_factor` times the longest of the recent successes in `tier`,
-    /// at least `limit_floor_secs`.
-    History { tier: Tier, longest: Duration },
-    /// No recorded success: `limit_ceiling_secs`.
+    /// `limit_factor` times `longest`, the longest of the recent successes
+    /// and stopped runs in `tier`, at least `limit_floor_secs`. `stopped`:
+    /// `longest` is a run stopped at its limit.
+    History {
+        tier: Tier,
+        longest: Duration,
+        stopped: bool,
+    },
+    /// No recorded success, but runs stopped at their limit in `tier`:
+    /// `limit_factor` times the longest of them, at least
+    /// `limit_ceiling_secs`.
+    AfterStops { tier: Tier, longest: Duration },
+    /// Nothing recorded: `limit_ceiling_secs`.
     Ceiling,
 }
 
@@ -117,6 +126,15 @@ pub struct Limit {
 /// least `limit_floor_secs`; else `limit_ceiling_secs`. The program tier is
 /// not used: the same program in another repository is a different command,
 /// and stopping a run is costlier than letting a hung one run on.
+///
+/// A run stopped at its limit counts as evidence that the command can take
+/// that long: the longest such run is scaled like a success, and with no
+/// success the result is at least the ceiling. Each stop so raises the next
+/// limit `limit_factor`-fold, so a command that legitimately outgrows its
+/// limit is stopped a bounded number of times rather than on every run
+/// (fail-open: the tool never turns a command that would have run into one
+/// that never can). A caller's short `--timeout` that stopped a run never
+/// lowers a limit, since only the longest run counts.
 pub fn runtime_limit(
     runs: &[Run],
     id: &Identity,
@@ -129,22 +147,47 @@ pub fn runtime_limit(
             from: LimitFrom::Flag,
         };
     }
+    let factor = settings.limit_factor.max(1.0);
+    let ceiling = Duration::from_secs(settings.limit_ceiling_secs);
     for tier in [Tier::Dir, Tier::Repo] {
-        let longest = recent(runs, id, tier, settings, Run::succeeded)
-            .map(|r| r.duration_ms)
-            .max();
-        if let Some(longest) = longest {
-            let longest = Duration::from_millis(longest);
-            let scaled = longest.mul_f64(settings.limit_factor.max(1.0));
-            let after = scaled.max(Duration::from_secs(settings.limit_floor_secs));
-            return Limit {
-                after: Some(after),
-                from: LimitFrom::History { tier, longest },
-            };
+        let longest = |keep: fn(&Run) -> bool| {
+            recent(runs, id, tier, settings, keep)
+                .map(|r| Duration::from_millis(r.duration_ms))
+                .max()
+        };
+        let success = longest(Run::succeeded);
+        let stop = longest(Run::stopped);
+        match (success, stop) {
+            (Some(success), stop) => {
+                let stopped = stop.is_some_and(|stop| stop > success);
+                let longest = if stopped {
+                    stop.unwrap_or(success)
+                } else {
+                    success
+                };
+                let after = longest
+                    .mul_f64(factor)
+                    .max(Duration::from_secs(settings.limit_floor_secs));
+                return Limit {
+                    after: Some(after),
+                    from: LimitFrom::History {
+                        tier,
+                        longest,
+                        stopped,
+                    },
+                };
+            }
+            (None, Some(longest)) => {
+                return Limit {
+                    after: Some(longest.mul_f64(factor).max(ceiling)),
+                    from: LimitFrom::AfterStops { tier, longest },
+                };
+            }
+            (None, None) => {}
         }
     }
     Limit {
-        after: Some(Duration::from_secs(settings.limit_ceiling_secs)),
+        after: Some(ceiling),
         from: LimitFrom::Ceiling,
     }
 }

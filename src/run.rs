@@ -152,14 +152,30 @@ pub fn describe_limit(limit: &Limit, settings: &Settings) -> String {
     match limit.from {
         LimitFrom::Flag if limit.after.is_none() => "none (--timeout 0)".into(),
         LimitFrom::Flag => "set by --timeout or PACE_TIMEOUT".into(),
-        LimitFrom::History { tier, longest } => format!(
-            "{}x the longest recent success {} ({}), at least {}",
+        LimitFrom::History {
+            tier,
+            longest,
+            stopped,
+        } => format!(
+            "{}x the longest recent {} {} ({}), at least {}",
             settings.limit_factor,
+            if stopped {
+                "run, one stopped at its limit,"
+            } else {
+                "success"
+            },
             tier.describe(),
             msg::duration(longest),
             msg::duration(Duration::from_secs(settings.limit_floor_secs))
         ),
-        LimitFrom::Ceiling => "the ceiling for a command with no recorded success".into(),
+        LimitFrom::AfterStops { tier, longest } => format!(
+            "{}x the longest recent run stopped at its limit {} ({}), at least the ceiling of {}",
+            settings.limit_factor,
+            tier.describe(),
+            msg::duration(longest),
+            msg::duration(Duration::from_secs(settings.limit_ceiling_secs))
+        ),
+        LimitFrom::Ceiling => "the ceiling for a command with no recorded run".into(),
     }
 }
 
@@ -292,13 +308,14 @@ impl Queue<'_> {
                 child::exit_spawn_error(&self.opts.command[0], &err)
             }
         };
-        if let sys::Probe::Alive { start } = sys::process(running.pid()) {
-            record.root = Some(ProcId {
+        let root = match sys::process(running.pid()) {
+            sys::Probe::Alive { start } => Some(ProcId {
                 pid: running.pid(),
                 start,
-            });
-        }
-        if let Err(err) = locked.write(&record) {
+            }),
+            _ => None,
+        };
+        if let Err(err) = locked.update(&mut record, |r| r.root = root) {
             msg::warn(format_args!(
                 "could not record the job's root process ({err})"
             ));
@@ -367,7 +384,7 @@ impl Queue<'_> {
         plan: &Plan,
         started: Instant,
     ) -> (child::Ended, measure::Supervised) {
-        let monitor = running.monitor();
+        let monitor = &running.monitor();
         let fixed = std::env::var(measure::PEAK_ENV)
             .ok()
             .and_then(|text| size::parse(&text).ok());
@@ -386,18 +403,25 @@ impl Queue<'_> {
                     self.settings.stop_grace(),
                     stopped,
                     |mem| {
-                        live.measured_mem = Some(mem);
-                        live.refreshed_ms = now_ms();
                         // A sample that cannot be written is replaced by the
                         // next; waiting long for the lock would delay the
                         // runtime limit.
                         if let Ok(locked) = self.store.lock(self.settings.poll_interval()) {
-                            let _ = locked.write(&live);
+                            let now = now_ms();
+                            let _ = locked.update(&mut live, |r| {
+                                r.measured_mem = Some(mem);
+                                r.refreshed_ms = now;
+                            });
                         }
                     },
                     || {
+                        let next = match limit.from {
+                            LimitFrom::Flag => "",
+                            _ => " The next run's limit allows for this one;",
+                        };
                         msg::say(format_args!(
-                            "job {seq} passed its runtime limit of {} ({}); stopping it",
+                            "job {seq} passed its runtime limit of {} ({}); stopping it.{next} \
+                             --timeout DURATION or {TIMEOUT_ENV} sets the limit, and 0 turns it off.",
                             msg::duration(limit.after.unwrap_or_default()),
                             describe_limit(&limit, self.settings)
                         ))
@@ -481,15 +505,15 @@ impl Queue<'_> {
             };
             match why {
                 None => {
-                    record.state = State::Running;
-                    record.started_ms = Some(now);
-                    record.refreshed_ms = now;
-                    locked.write(record)?;
+                    locked.update(record, |r| {
+                        r.state = State::Running;
+                        r.started_ms = Some(now);
+                        r.refreshed_ms = now;
+                    })?;
                     return Ok((next_notice.map(|_| began.elapsed()), locked));
                 }
                 Some(why) => {
-                    record.refreshed_ms = now;
-                    locked.write(record)?;
+                    locked.update(record, |r| r.refreshed_ms = now)?;
                     drop(locked);
                     match next_notice {
                         None => self.announce(record.seq, &why, None),

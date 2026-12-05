@@ -11,10 +11,10 @@ use std::ptr::null;
 use std::os::windows::io::AsRawHandle;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
     JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOBOBJECTINFOCLASS,
     JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
@@ -105,18 +105,17 @@ pub fn exited(child: &Child) {
     unsafe { WaitForSingleObject(child.as_raw_handle() as HANDLE, INFINITE) };
 }
 
-/// A job object's handle, copied for the monitoring thread. The job outlives
-/// every use: see `child::Monitor`.
-#[derive(Clone, Copy)]
+/// The job object's and the child's handles, copied for the monitoring
+/// thread. Both outlive every use: see `child::Monitor`.
 pub struct Monitor {
     job: Option<usize>,
-    child: u32,
+    child: usize,
 }
 
 pub fn monitor(child: &Child, state: &JobState) -> Monitor {
     Monitor {
         job: state.job.as_ref().map(|job| job.0 as usize),
-        child: child.id(),
+        child: child.as_raw_handle() as usize,
     }
 }
 
@@ -151,7 +150,9 @@ impl Monitor {
     /// has no polite request to send a tree, so `force` changes nothing.
     pub fn stop(&self, _force: bool) {
         let Ok(job) = self.job() else {
-            terminate(self.child);
+            // SAFETY: the child's handle is valid until it is reaped, and
+            // has every access right.
+            unsafe { TerminateProcess(self.child as HANDLE, 1) };
             return;
         };
         // SAFETY: no preconditions.
@@ -166,22 +167,46 @@ impl Monitor {
                 return;
             }
             for pid in others {
-                terminate(pid);
+                terminate_in(job, pid);
             }
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+
+    /// Whether the child has exited (its handle, held until it is reaped,
+    /// keeps answering after it has).
+    pub fn exited(&self) -> bool {
+        // SAFETY: the handle is valid until the child is reaped.
+        unsafe { WaitForSingleObject(self.child as HANDLE, 0) == WAIT_OBJECT_0 }
+    }
 }
 
-fn terminate(pid: u32) {
+/// Terminates process `pid` if it is in `job`. The pid was read from the
+/// job's list, and its process may have exited and the pid been reused
+/// since; once a handle is open the process cannot go away under it, so the
+/// check on that handle is the one that counts.
+fn terminate_in(job: HANDLE, pid: u32) {
     // SAFETY: plain call; a null handle means failure.
-    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        )
+    };
     if handle.is_null() {
         return;
     }
+    let mut in_job: BOOL = 0;
+    // SAFETY: valid process handle with PROCESS_QUERY_LIMITED_INFORMATION
+    // and the job handle its creator holds (every access right, so
+    // JOB_OBJECT_QUERY); `in_job` is a valid BOOL to fill.
+    let ok = unsafe { IsProcessInJob(handle, job, &mut in_job) };
     // SAFETY: valid handle with PROCESS_TERMINATE, closed once.
     unsafe {
-        TerminateProcess(handle, 1);
+        if ok != 0 && in_job != 0 {
+            TerminateProcess(handle, 1);
+        }
         CloseHandle(handle);
     }
 }

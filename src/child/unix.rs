@@ -4,10 +4,14 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use signal_hook::consts::signal::{SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 use signal_hook::iterator::Signals;
+
+use crate::record::ProcId;
+use crate::sys::{Liveness, Probe};
 
 /// A termination signal received while no child was running; 0 for none.
 static PENDING: AtomicI32 = AtomicI32::new(0);
@@ -100,16 +104,21 @@ pub fn spawn(mut cmd: Command) -> io::Result<(Child, JobState)> {
     Ok((child, JobState { own_group }))
 }
 
-#[derive(Clone, Copy)]
 pub struct Monitor {
     pid: u32,
     own_group: bool,
+    /// In the shared-group case, every process of the tree a stop has
+    /// signalled, by pid and start time: once the root has exited, its
+    /// descendants are no longer found under it, and a later stop signals
+    /// these instead.
+    signalled: Mutex<Vec<ProcId>>,
 }
 
 pub fn monitor(child: &Child, state: &JobState) -> Monitor {
     Monitor {
         pid: child.id(),
         own_group: state.own_group,
+        signalled: Mutex::new(Vec::new()),
     }
 }
 
@@ -119,10 +128,12 @@ impl Monitor {
     }
 
     /// The child's group gets the signal when it leads one. Otherwise it
-    /// shares the wrapper's group, and each process of the tree as read now
-    /// gets it, the root last: a process other than the root can
-    /// exit and its pid be reused between the read and the signal, a window
-    /// of microseconds that the shared-group case accepts.
+    /// shares the wrapper's group, and each process of the tree as read now,
+    /// together with every process an earlier stop signalled that is still
+    /// alive with the same start time, gets it, the root last. A process
+    /// other than the root can exit and its pid be reused between the check
+    /// and the signal, a window of microseconds that the shared-group case
+    /// accepts.
     pub fn stop(&self, force: bool) {
         let signal = if force { libc::SIGKILL } else { SIGTERM };
         let Ok(pid) = i32::try_from(self.pid) else {
@@ -132,11 +143,21 @@ impl Monitor {
             send(-pid, signal);
             return;
         }
-        let pids = crate::sys::tree(self.pid)
+        let mut signalled = self.signalled.lock().unwrap_or_else(|e| e.into_inner());
+        let tree = crate::sys::tree(self.pid)
             .map(|t| t.pids)
             .unwrap_or_default();
-        for other in pids.iter().filter(|&&p| p != self.pid) {
-            if let Ok(other) = i32::try_from(*other) {
+        for other in tree.into_iter().filter(|&p| p != self.pid) {
+            if let Probe::Alive { start } = crate::sys::process(other) {
+                let id = ProcId { pid: other, start };
+                if !signalled.contains(&id) {
+                    signalled.push(id);
+                }
+            }
+        }
+        signalled.retain(|&id| crate::sys::liveness(id) != Liveness::Gone);
+        for id in signalled.iter() {
+            if let Ok(other) = i32::try_from(id.pid) {
                 // SAFETY: kill has no memory-safety preconditions.
                 unsafe { libc::kill(other, signal) };
             }
@@ -144,6 +165,31 @@ impl Monitor {
         // SAFETY: as above; the root is unreaped, so its pid is its own.
         unsafe { libc::kill(pid, signal) };
     }
+
+    /// Whether the root has exited (it is not reaped until the monitor is
+    /// done with, so its pid is still its own).
+    pub fn exited(&self) -> bool {
+        exited_now(self.pid)
+    }
+}
+
+/// Whether the child `pid` has exited, leaving it waitable.
+fn exited_now(pid: u32) -> bool {
+    // SAFETY: zeroed is a valid siginfo_t for waitid to fill.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid siginfo_t; WNOWAIT leaves the child waitable,
+    // WNOHANG returns at once. With WNOHANG, a child that has not exited
+    // leaves `si_pid` zero (waitid(2)).
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+        )
+    };
+    // SAFETY: waitid filled `info` (or left it zeroed).
+    rc == 0 && unsafe { info.si_pid() } != 0
 }
 
 /// The run's totals from getrusage(2) RUSAGE_CHILDREN: the wrapper's only

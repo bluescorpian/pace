@@ -102,10 +102,15 @@ pub struct Supervised {
 /// Samples the job every `interval` until `stop` receives or its sender is
 /// dropped, calling `on_sample` with each memory figure. Once the job has
 /// run past `limit`, calls `on_limit` and asks the tree to stop, then kills
-/// it if it is still running `grace` later.
+/// it if it is still running `grace` later. A root that has already exited
+/// by itself when the limit passes is not stopped and the run not counted as
+/// stopped: the sender is dropped only once the wrapper has seen the exit,
+/// which can be just after the limit. A root that exits by itself in the
+/// microseconds between that check and the signal is still counted as
+/// stopped.
 #[allow(clippy::too_many_arguments)]
 pub fn supervise(
-    monitor: Monitor,
+    monitor: &Monitor,
     mut tracker: Tracker,
     started: Instant,
     interval: Duration,
@@ -135,6 +140,10 @@ pub fn supervise(
         if let Ok(usage) = monitor.sample() {
             tracker.observe(elapsed, &usage);
             on_sample(tracker.mem_of(&usage));
+        }
+        if past_limit(elapsed, limit) && on_limit.is_some() && monitor.exited() {
+            // Ended by itself; the wrapper is about to drop the sender.
+            break;
         }
         if past_limit(elapsed, limit)
             && let Some(on_limit) = on_limit.take()
