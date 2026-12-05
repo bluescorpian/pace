@@ -31,6 +31,15 @@ jobs:
       - if: runner.os == 'Linux'
         run: shellcheck src/shim/pace.sh
 
+      # The mod's line parser: pure TypeScript, OS-independent, so Linux only.
+      # Node 22.18+ runs .ts files by stripping their types.
+      - if: runner.os == 'Linux'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - if: runner.os == 'Linux'
+        run: node --test claude-code/hooks/line.test.ts
+
       - run: cargo clippy --locked --all-targets -- -D warnings
 
       - run: cargo test --locked
