@@ -1,0 +1,14 @@
+{
+  "name": "pace",
+  "owner": {
+    "name": "Harry Kruger"
+  },
+  "description": "pace, a machine-wide scheduler for heavy developer commands, and its Claude Code mod.",
+  "plugins": [
+    {
+      "name": "pace",
+      "source": "./claude-code",
+      "description": "Runs heavy Bash commands under pace, the machine-wide scheduler, once Claude Code has allowed them as typed."
+    }
+  ]
+}

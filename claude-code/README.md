@@ -42,20 +42,30 @@ starts, the command runs as typed, unqueued.
 ## Install
 
 1. Install the `pace` binary and put it on `PATH` (or set the `binary`
-   option below). The mod checks that `pace --version` prints `pace ...`
-   and does nothing if it does not.
-2. Load the mod. Until it can be installed from the repository, point
-   Claude Code at this folder, for one session:
+   option below): see [Install](../README.md#install). The mod checks that
+   `pace --version` prints `pace ...` and does nothing if it does not.
+2. Install the mod from this repository, which is its marketplace. At the
+   prompt of a terminal session:
 
-   ```sh
-   claude --plugin-dir /path/to/pace/claude-code
+   ```
+   /plugin install pace --marketplace bluescorpian/pace
    ```
 
-   or for every session, in `~/.claude/settings.json`:
+   Answer `y` to add the marketplace, then pick a scope (user, for every
+   session). From a shell, the same is
+   `claude plugin install pace --marketplace bluescorpian/pace`. In the
+   desktop app, where `/plugin` does not run: + next to the prompt box,
+   Plugins, Add marketplace with `bluescorpian/pace`, then Add plugin.
 
-   ```json
-   { "env": { "CLAUDE_CODE_PLUGIN_DIRS": "/path/to/pace/claude-code" } }
-   ```
+   While the repository is private, this works only for GitHub accounts
+   that can read it, on a machine that already has a git credential for
+   github.com (an SSH key, or `gh auth login` then `gh auth setup-git`);
+   the install never asks for one.
+
+To run the mod from a checkout instead, while changing it:
+`claude --plugin-dir /path/to/pace/claude-code` for one session, or
+`{ "env": { "CLAUDE_CODE_PLUGIN_DIRS": "/path/to/pace/claude-code" } }` in
+`~/.claude/settings.json` for every session.
 
 ## Sandbox
 
