@@ -7,9 +7,6 @@ name: Release
 on:
   push:
     tags: ["v*"]
-    # TEMPORARY: workflow_dispatch needs this file on the default branch, so
-    # slice 7 exercises it by push. Reverted before merge.
-    branches: [slice-7]
   workflow_dispatch:
 
 permissions:
