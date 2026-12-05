@@ -4,8 +4,12 @@
 //! `config.toml` that matches the job; else `normal`.
 //!
 //! A pattern is a glob over the whole command line as typed after pace's own
-//! flags, its arguments joined by single spaces, or over the job's `--name`:
-//! `*` matches any run of characters, `?` any one. In `config.toml`:
+//! flags, its arguments joined by single spaces, or over that line with the
+//! launchers in front of it skipped (`timeout 120 pnpm test` is tried as
+//! `pnpm test` too; see [`crate::identity::without_launchers`]), or over the
+//! job's `--name`: `*` matches any run of characters, `?` any one. These are
+//! character globs, unlike the Claude Code mod's heavy patterns, which match
+//! whole words (`claude-code/README.md`). In `config.toml`:
 //!
 //! ```toml
 //! [[priority]]
@@ -15,7 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::identity::Identity;
+use crate::identity::{Identity, without_launchers};
 use crate::record::Priority;
 
 /// The environment form of `--priority`; the flag wins.
@@ -68,9 +72,12 @@ pub fn choose(
         };
     }
     let line = id.command.join(" ");
+    let launched = without_launchers(&id.command).join(" ");
     let found = patterns.iter().find(|p| {
         p.class != Priority::Unknown
-            && (glob(&p.pattern, &line) || id.name.as_deref().is_some_and(|n| glob(&p.pattern, n)))
+            && (glob(&p.pattern, &line)
+                || glob(&p.pattern, &launched)
+                || id.name.as_deref().is_some_and(|n| glob(&p.pattern, n)))
     });
     match found {
         Some(p) => Class {
