@@ -1,4 +1,4 @@
-//! Probes of OS behaviour the design rests on (spec, slice 1). Each prints
+//! Probes of OS behaviour the design rests on (spec, slices 1 and 2). Each prints
 //! what it observed; none asserts, because the point is to learn what the OS
 //! does. CI runs them on Linux, macOS and Windows.
 //!
@@ -8,6 +8,10 @@
 //! probe lock-release             how soon a killed holder's file lock frees
 //! probe kill-tree PACE_BINARY    what happens to a job's tree when its
 //!                                wrapper is killed, and when its place frees
+//! probe tree-memory              what a job's tree reads as while it holds
+//!                                known amounts of memory, and the run's totals
+//! probe stop-tree                whether stopping a job's tree (the runtime
+//!                                limit) ends it and spares the caller
 //! probe all PACE_BINARY          every probe above
 //! ```
 //!
@@ -37,6 +41,30 @@ fn main() {
             start_time();
             lock_release();
             kill_tree(pace);
+            tree_memory();
+            stop_tree();
+        }
+        Some("tree-memory") => tree_memory(),
+        Some("stop-tree") => stop_tree(),
+        Some("alloc") => {
+            // alloc READY MB [CHILD_MB]: hold MB of touched memory, start a
+            // grandchild holding CHILD_MB, then say so in READY.
+            let ready = arg(1).unwrap().to_string();
+            let mb: usize = arg(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let held = vec![1u8; mb << 20];
+            let mut grandchild = arg(3).map(|child_mb| {
+                let child_ready = format!("{ready}.child");
+                let child = helper(&["alloc", &child_ready, child_mb]).spawn().unwrap();
+                wait_for(Path::new(&child_ready), Duration::from_secs(20));
+                child
+            });
+            fs::write(&ready, std::process::id().to_string()).unwrap();
+            sleep(Duration::from_secs(20));
+            std::hint::black_box(&held);
+            if let Some(child) = grandchild.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
         // Helpers.
         Some("sleep") => sleep(Duration::from_secs(
@@ -65,7 +93,7 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "usage: probe capacity | start-time | lock-release | kill-tree PACE | all PACE"
+                "usage: probe capacity | start-time | lock-release | kill-tree PACE | tree-memory | stop-tree | all PACE"
             );
             std::process::exit(2);
         }
@@ -307,6 +335,125 @@ fn kill_tree(pace: &Path) {
                 .lines()
                 .last()
                 .unwrap_or("")
+        ),
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Starts a job (as the wrapper would) whose root holds `root_mb` and whose
+/// grandchild holds `child_mb`, and waits until both have touched it.
+fn alloc_job(name: &str, root_mb: &str, child_mb: &str) -> Option<(pace::child::Job, PathBuf)> {
+    let dir = scratch(name);
+    let ready = dir.join("ready");
+    let command: Vec<OsString> = vec![
+        std::env::current_exe().unwrap().into(),
+        "alloc".into(),
+        ready.clone().into(),
+        root_mb.into(),
+        child_mb.into(),
+    ];
+    let job = match pace::child::spawn(&command, 0) {
+        Ok(job) => job,
+        Err(err) => {
+            say(name, format_args!("FAILED to start the job: {err}"));
+            return None;
+        }
+    };
+    if !wait_for(&ready, Duration::from_secs(30)) {
+        say(name, "FAILED: the job never got ready");
+        job.monitor().stop(true);
+        let _ = job.wait(|| ());
+        return None;
+    }
+    Some((job, dir))
+}
+
+fn tree_memory() {
+    const ROOT_MB: &str = "96";
+    const CHILD_MB: &str = "48";
+    let Some((job, dir)) = alloc_job("tree-memory", ROOT_MB, CHILD_MB) else {
+        return;
+    };
+    say(
+        "tree-memory",
+        format_args!("root holds {ROOT_MB} MiB, grandchild {CHILD_MB} MiB, both touched"),
+    );
+    let monitor = job.monitor();
+    for i in 0..3 {
+        match monitor.sample() {
+            Ok(usage) => say(
+                "tree-memory",
+                format_args!(
+                    "sample {i}: {} processes {:?}, mem {} ({}), largest single peak {}, cpu {:?}",
+                    usage.pids.len(),
+                    usage.pids,
+                    usage.mem,
+                    pace::size::format(usage.mem),
+                    pace::size::format(usage.top_peak),
+                    usage.cpu
+                ),
+            ),
+            Err(err) => say("tree-memory", format_args!("sample {i} FAILED: {err}")),
+        }
+        sleep(Duration::from_millis(300));
+    }
+    monitor.stop(true);
+    let (ended, ()) = job.wait(|| ());
+    say(
+        "tree-memory",
+        format_args!(
+            "after the run: totals cpu {:?}, peak {:?} ({}); status {:?}",
+            ended.totals.cpu,
+            ended.totals.peak_mem,
+            ended.totals.peak_mem.map_or("?".into(), pace::size::format),
+            ended.status.map_err(|e| e.to_string())
+        ),
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+fn stop_tree() {
+    let Some((job, dir)) = alloc_job("stop-tree", "1", "1") else {
+        return;
+    };
+    let ready = dir.join("ready");
+    let read_pid = |path: &Path| {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|t| t.trim().parse::<u32>().ok())
+    };
+    let ids: Vec<ProcId> = [read_pid(&ready), read_pid(&dir.join("ready.child"))]
+        .into_iter()
+        .flatten()
+        .filter_map(|pid| match sys::process(pid) {
+            Probe::Alive { start } => Some(ProcId { pid, start }),
+            _ => None,
+        })
+        .collect();
+    let monitor = job.monitor();
+    let asked = Instant::now();
+    monitor.stop(false);
+    let mut gone = None;
+    while asked.elapsed() < Duration::from_secs(10) {
+        if ids.iter().all(|id| !sys::is_alive(*id)) {
+            gone = Some(asked.elapsed());
+            break;
+        }
+        sleep(Duration::from_millis(10));
+    }
+    say(
+        "stop-tree",
+        format_args!(
+            "polite stop: root and grandchild gone after {gone:?} (None: still running after 10s)"
+        ),
+    );
+    monitor.stop(true);
+    let (ended, ()) = job.wait(|| ());
+    say(
+        "stop-tree",
+        format_args!(
+            "this process survived the stop; job status {:?}",
+            ended.status.map_err(|e| e.to_string())
         ),
     );
     let _ = fs::remove_dir_all(dir);
