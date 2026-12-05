@@ -128,6 +128,7 @@ impl Plan {
             root: None,
             measured_mem: None,
             runtime_limit_secs: self.limit.after.map(|d| d.as_secs().max(1)),
+            extra: Default::default(),
         }
     }
 }

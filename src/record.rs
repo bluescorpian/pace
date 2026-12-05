@@ -7,7 +7,9 @@
 //!   `#[serde(default)]`: a reader treats a missing field as unknown, never as
 //!   zero.
 //! - A reader ignores fields it does not know (serde's default; do not add
-//!   `deny_unknown_fields`).
+//!   `deny_unknown_fields`), and a writer keeps them: they are held in
+//!   [`Record::extra`] and written back, so a copy rewriting a record another
+//!   version created (`pace bump`, decision 19) does not drop its fields.
 //! - An enum value a reader does not know parses as `Unknown`.
 
 use serde::{Deserialize, Serialize};
@@ -106,6 +108,10 @@ pub struct Record {
     /// None: no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_limit_secs: Option<u64>,
+    /// Fields this version does not know, from a newer one: kept as read
+    /// and written back unchanged.
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Record {
