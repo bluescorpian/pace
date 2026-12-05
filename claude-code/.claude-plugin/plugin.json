@@ -2,7 +2,7 @@
   "name": "pace",
   "version": "0.1.0",
   "description": "Runs heavy Bash commands (tests, typechecks, builds) under pace, the machine-wide scheduler, once Claude Code has allowed them as typed.",
-  "license": "UNLICENSED",
+  "license": "MIT OR Apache-2.0",
   "userConfig": {
     "patterns": {
       "type": "string",
