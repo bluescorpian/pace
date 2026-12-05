@@ -1089,6 +1089,15 @@ fn a_job_past_its_limit_is_stopped_and_exits_124() {
         let out = run(cmd.args(shell(script)));
         assert_eq!(out.status.code(), Some(124), "{}", text(&out.stderr));
         assert!(started.elapsed() < Duration::from_secs(15));
+        // The stop line says how to change or turn off the limit.
+        let stderr = text(&out.stderr);
+        let line = stderr
+            .lines()
+            .find(|l| l.contains("runtime limit"))
+            .unwrap_or_else(|| panic!("no stop line: {stderr}"));
+        for word in ["--timeout", "PACE_TIMEOUT", "0"] {
+            assert!(line.contains(word), "{word} not named: {line}");
+        }
     }
 }
 
@@ -1132,6 +1141,86 @@ fn every_run_is_recorded_and_history_is_bounded_per_command() {
             .unwrap()
             .permissions()
             .mode();
+        assert_eq!(mode & 0o077, 0, "history readable by others: {mode:o}");
+    }
+}
+
+#[test]
+fn a_field_another_copy_changes_survives_the_wrappers_samples() {
+    use pace::record::Priority;
+    use pace::settings::Settings;
+    use pace::store::Store;
+
+    let dir = state("record-update");
+    std::fs::write(
+        dir.join("config.toml"),
+        "poll_interval_ms = 50\nsample_interval_ms = 20\n",
+    )
+    .unwrap();
+    let work = scratch("record-update-work");
+    let job = held(&dir, &work, "a", "1G");
+    let store = Store::open(&dir).unwrap();
+    let settings = Settings::default();
+    let read = || {
+        let locked = store.lock(Duration::from_secs(5)).unwrap();
+        locked.entries(&settings).unwrap().remove(0).record
+    };
+    let changed_at = {
+        let locked = store.lock(Duration::from_secs(5)).unwrap();
+        let mut record = locked.entries(&settings).unwrap().remove(0).record;
+        record.priority = Priority::Bulk;
+        locked.write(&record).unwrap();
+        record.refreshed_ms
+    };
+    // Several samples are written after the change.
+    wait_for("samples after the change", || {
+        read().refreshed_ms > changed_at + 200
+    });
+    assert_eq!(read().priority, Priority::Bulk);
+    release(&work, "a");
+    assert!(finish(job).status.success());
+}
+
+#[cfg(unix)]
+mod unix_limits {
+    use super::*;
+
+    #[test]
+    fn a_stopped_job_s_descendant_that_ignores_term_is_still_killed() {
+        let dir = state("stop-ignored-term");
+        std::fs::write(
+            dir.join("config.toml"),
+            "poll_interval_ms = 50\nstop_grace_secs = 1\n",
+        )
+        .unwrap();
+        let work = scratch("stop-ignored-term-work");
+        let script = "trap '' TERM; sleep 30 & echo $! > child.pid; wait";
+        let out = run(pace(&dir, "8G/16G").current_dir(&work).args([
+            "--timeout",
+            "1s",
+            "sh",
+            "-c",
+            script,
+        ]));
+        assert_eq!(out.status.code(), Some(124), "{}", text(&out.stderr));
+        let child: u32 = std::fs::read_to_string(work.join("child.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        wait_for("TERM-ignoring child to be killed", || !exists(child));
+    }
+
+    #[test]
+    fn a_wider_history_file_is_tightened_to_owner_only_on_the_next_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = state("history-mode");
+        let file = dir.join("history.jsonl");
+        std::fs::write(&file, "").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let out = run(pace(&dir, "8G/16G").args([PACE, "--version"]));
+        assert!(out.status.success());
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o077, 0, "history readable by others: {mode:o}");
     }
 }

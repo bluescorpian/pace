@@ -158,3 +158,32 @@ fn the_limit_is_several_times_the_longest_success_else_a_generous_ceiling() {
     let flag = runtime_limit(&runs, &build(), Some(Duration::from_secs(5)), &s);
     assert_eq!(flag.after, Some(Duration::from_secs(5)));
 }
+
+fn stopped(id: &Identity, secs: u64) -> Run {
+    Run {
+        exit_code: None,
+        signal: Some(15),
+        timed_out: Some(true),
+        ..run(id, secs, 0, G)
+    }
+}
+
+#[test]
+fn a_run_stopped_at_its_limit_raises_the_next_limit() {
+    let s = Settings::default();
+    let hour = Duration::from_secs(3600);
+    let ceiling = Duration::from_secs(s.limit_ceiling_secs);
+
+    // Never succeeded: stopped at the ceiling, the next limit is higher.
+    let runs = vec![stopped(&build(), s.limit_ceiling_secs)];
+    let next = runtime_limit(&runs, &build(), None, &s).after.unwrap();
+    assert_eq!(next, ceiling.mul_f64(s.limit_factor));
+
+    // A caller's short --timeout that stopped a run lowers nothing.
+    let runs = vec![run(&build(), 3600, 0, G), stopped(&build(), 1)];
+    let next = runtime_limit(&runs, &build(), None, &s).after.unwrap();
+    assert_eq!(next, hour.mul_f64(s.limit_factor));
+    let runs = vec![stopped(&build(), 1)];
+    let next = runtime_limit(&runs, &build(), None, &s).after.unwrap();
+    assert!(next >= ceiling, "{next:?}");
+}
