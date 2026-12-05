@@ -8,6 +8,7 @@ pub mod capacity;
 pub mod child;
 pub mod cli;
 pub mod decide;
+pub mod init;
 pub mod msg;
 pub mod paths;
 pub mod record;

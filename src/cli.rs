@@ -28,11 +28,12 @@ use std::ffi::OsString;
 use std::process::ExitCode;
 
 use crate::run::{self, RunOpts};
-use crate::{msg, size, status};
+use crate::{init, msg, size, status};
 
 const USAGE: &str = "\
 Usage: pace [--mem SIZE] [--] COMMAND [ARGS...]
        pace status
+       pace init [--force] sh|cmd|node [PATH]
 
 Runs COMMAND once the machine has memory for it, queueing it behind other
 heavy commands until then. The command's exit status, stdin, stdout and
@@ -49,6 +50,7 @@ with a warning; the command still runs.
 
 Commands:
   status         list running and waiting jobs
+  init           write a repo shim for heavy steps (`pace init --help`)
 
 Environment:
   PACE_DIR       state directory (default: the OS's per-user state directory)
@@ -57,7 +59,7 @@ Environment:
 
 /// Subcommands of later versions. They already take precedence over a
 /// command of the same name, so that adding them changes nothing.
-const RESERVED: [&str; 4] = ["why", "history", "bump", "init"];
+const RESERVED: [&str; 3] = ["why", "history", "bump"];
 
 /// Flags that take a separate value: `--mem` and those later slices add
 /// (`--name`, decision 13; `--priority`, decision 19; `--timeout`, decision
@@ -69,6 +71,7 @@ const VALUE_FLAGS: [&str; 4] = ["--mem", "--name", "--priority", "--timeout"];
 enum Invocation {
     Run(RunOpts),
     Status,
+    Init(init::Opts),
     Help,
     Version,
 }
@@ -89,10 +92,12 @@ pub fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Ok(Invocation::Init(opts)) => init::init(opts),
         Ok(Invocation::Help) => {
             print!("{USAGE}");
             ExitCode::SUCCESS
         }
+        // Repo shims check for this line's `pace ` prefix (src/init.rs).
         Ok(Invocation::Version) => {
             println!("pace {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -123,6 +128,9 @@ fn parse(args: Vec<OsString>, warnings: &mut Vec<String>) -> Result<Invocation, 
                         extra.to_string_lossy()
                     )),
                 };
+            }
+            if text == "init" {
+                return init::parse(args.collect()).map(Invocation::Init);
             }
             if RESERVED.contains(&text) {
                 return Err(format!(

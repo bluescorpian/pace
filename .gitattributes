@@ -1,1 +1,3 @@
 scripts/gate text eol=lf
+# The repo shims: `pace init` embeds them and sets the line endings each needs.
+src/shim/* text eol=lf
