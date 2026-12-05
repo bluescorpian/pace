@@ -1,0 +1,119 @@
+//! Running the command: as a supervised job, or directly.
+//!
+//! A supervised job's process tree is tied to its wrapper where the OS
+//! allows (decision 9):
+//!
+//! - Unix: unless the wrapper is in the foreground of a terminal, the child
+//!   leads a process group of its own, and the termination signals the
+//!   wrapper receives (INT, TERM, HUP, QUIT) are passed to the whole group.
+//!   In a terminal's foreground the child stays in the wrapper's group, so
+//!   the terminal's own Ctrl-C and Ctrl-Z reach the tree and job control
+//!   keeps working; only TERM, which is aimed at the wrapper alone, is
+//!   passed on, to the child. A SIGKILLed wrapper cannot pass anything on:
+//!   the tree outlives it, and peers count it until its root exits.
+//! - Windows: the wrapper puts itself in a job object that kills every
+//!   process in it when the last handle closes, then starts the child, which
+//!   inherits the job. If the wrapper dies, however it dies, the tree dies
+//!   with it. On a normal exit the wrapper lifts that limit first, so
+//!   processes the command meant to leave behind survive as they would
+//!   without the tool.
+//!
+//! Either way the wrapper ends the way its child did: same exit code, or on
+//! Unix the same signal.
+
+use std::ffi::OsString;
+use std::io;
+use std::process::{Child, Command, ExitStatus};
+
+use crate::msg;
+
+#[cfg(unix)]
+#[path = "child/unix.rs"]
+mod os;
+#[cfg(windows)]
+#[path = "child/windows.rs"]
+mod os;
+
+/// Environment variable through which a job marks its child, so that a
+/// nested copy of the tool runs inside the outer job (decision 10).
+pub const JOB_ENV: &str = "PACE_JOB";
+
+/// Prepares for supervising a job. Call before joining the queue, so that a
+/// termination signal while waiting is caught (see [`pending_signal`]).
+pub fn install_handlers() -> io::Result<()> {
+    os::install_handlers()
+}
+
+/// A termination signal that arrived while no child was running, if any.
+/// The caller leaves the queue and then calls [`die_by`] with it.
+pub fn pending_signal() -> Option<i32> {
+    os::pending_signal()
+}
+
+/// Ends the process as if `signal` had killed it.
+pub fn die_by(signal: i32) -> ! {
+    os::die_by(signal)
+}
+
+pub struct Job {
+    child: Child,
+    os: os::JobState,
+}
+
+/// Starts `command` as job `seq`.
+pub fn spawn(command: &[OsString], seq: u64) -> io::Result<Job> {
+    let mut cmd = Command::new(&command[0]);
+    cmd.args(&command[1..]).env(JOB_ENV, seq.to_string());
+    let (child, os) = os::spawn(cmd)?;
+    Ok(Job { child, os })
+}
+
+impl Job {
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Waits for the child, passing signals on meanwhile.
+    pub fn wait(mut self) -> io::Result<ExitStatus> {
+        let status = self.child.wait();
+        os::finish(self.os);
+        status
+    }
+}
+
+/// Runs `command` with no queueing and no record, ending the way it ends:
+/// for nested calls and when scheduling has failed.
+pub fn run_direct(command: &[OsString]) -> ! {
+    let mut cmd = Command::new(&command[0]);
+    cmd.args(&command[1..]);
+    match os::run_direct(cmd) {
+        Ok(status) => exit_like(status),
+        Err(err) => exit_spawn_error(&command[0], &err),
+    }
+}
+
+/// Ends the process the way `status` says the child ended.
+pub fn exit_like(status: ExitStatus) -> ! {
+    os::exit_like(status)
+}
+
+/// Reports a command that could not be started and exits the way a shell
+/// would: 127 when it does not exist, 126 when it cannot be executed.
+pub fn exit_spawn_error(program: &OsString, err: &io::Error) -> ! {
+    let program = program.to_string_lossy();
+    let code = match err.kind() {
+        io::ErrorKind::NotFound => {
+            msg::say(format_args!("{program}: command not found"));
+            127
+        }
+        io::ErrorKind::PermissionDenied => {
+            msg::say(format_args!("{program}: permission denied"));
+            126
+        }
+        _ => {
+            msg::say(format_args!("cannot run {program}: {err}"));
+            126
+        }
+    };
+    std::process::exit(code)
+}

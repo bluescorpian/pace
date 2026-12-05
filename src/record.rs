@@ -1,0 +1,118 @@
+//! The record each waiting or running job keeps in the state directory.
+//!
+//! Records are read by every copy of the tool, including older and newer
+//! versions than the one that wrote them. The rules for that:
+//!
+//! - A field added after rules version 1 must be an `Option` with
+//!   `#[serde(default)]`: a reader treats a missing field as unknown, never as
+//!   zero.
+//! - A reader ignores fields it does not know (serde's default; do not add
+//!   `deny_unknown_fields`).
+//! - An enum value a reader does not know parses as `Unknown`.
+
+use serde::{Deserialize, Serialize};
+
+/// The version of the scheduling rules this build applies. Bump it when the
+/// start decision changes in a way older copies would not follow; a copy
+/// never lets a waiter running older rules hold the queue for it.
+pub const RULES: u32 = 1;
+
+/// A process, identified so that a reused pid is not mistaken for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcId {
+    pub pid: u32,
+    /// The process's start time in an OS-specific unit, compared only for
+    /// equality: clock ticks since boot on Linux, microseconds since the
+    /// epoch on macOS, a FILETIME on Windows.
+    pub start: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Waiting,
+    Running,
+    /// A state from a newer version. Counted as holding its memory, never as
+    /// a waiter.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Priority class (decision 19). Every job is `Normal` until priorities land;
+/// the field is recorded now so that records keep one shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Priority {
+    Urgent,
+    Normal,
+    Bulk,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Where a job's expected memory came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MemSource {
+    /// The `default_mem` setting.
+    Default,
+    /// `--mem` on the command line.
+    Flag,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Record {
+    /// The rules version of the copy that wrote this record.
+    pub rules: u32,
+    /// Arrival order, assigned under the global lock. Also the job's id.
+    pub seq: u64,
+    pub state: State,
+    pub priority: Priority,
+    /// When the job joined the queue, in milliseconds since the Unix epoch.
+    pub arrived_ms: u64,
+    /// When the job last rewrote its record, in milliseconds since the Unix
+    /// epoch. Waiters refresh every poll; see `stale_after_secs`.
+    pub refreshed_ms: u64,
+    /// When the job was admitted, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_ms: Option<u64>,
+    /// Identity (decision 13): the command line as typed after the tool's own
+    /// flags, and the directory it runs in. History tiers add to this.
+    pub command: Vec<String>,
+    pub cwd: String,
+    /// Memory the job is expected to need, in bytes.
+    pub expected_mem: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_source: Option<MemSource>,
+    /// The wrapper: the copy of the tool that owns this record.
+    pub wrapper: ProcId,
+    /// The job's root process, once it has started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<ProcId>,
+    /// The job's last measured memory, in bytes. Nothing measures it yet, so
+    /// a running job is assumed not to have grown into any of its promise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_mem: Option<u64>,
+    /// The runtime limit, in seconds. None: no limit known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_limit_secs: Option<u64>,
+}
+
+impl Record {
+    /// Memory promised to this job and not yet grown into: what the start
+    /// decision subtracts from available memory on its behalf.
+    pub fn outstanding_mem(&self) -> u64 {
+        self.expected_mem
+            .saturating_sub(self.measured_mem.unwrap_or(0))
+    }
+}
+
+/// Milliseconds since the Unix epoch: the clock every record's times use.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}

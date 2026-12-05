@@ -1,0 +1,102 @@
+//! Unix: process groups and signal forwarding. See the parent module.
+
+use std::io;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Child, Command, ExitStatus};
+use std::sync::atomic::{AtomicI32, Ordering};
+
+use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+use signal_hook::iterator::Signals;
+
+/// A termination signal received while no child was running; 0 for none.
+static PENDING: AtomicI32 = AtomicI32::new(0);
+/// Where signals go: 0 while no child runs, the child's pid when it shares
+/// the wrapper's process group, minus its process group id when it leads
+/// its own.
+static TARGET: AtomicI32 = AtomicI32::new(0);
+
+pub fn install_handlers() -> io::Result<()> {
+    let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP, SIGQUIT])?;
+    std::thread::Builder::new()
+        .name("pace-signals".into())
+        .spawn(move || {
+            for signal in signals.forever() {
+                deliver(signal);
+            }
+        })?;
+    Ok(())
+}
+
+fn deliver(signal: i32) {
+    let target = TARGET.load(Ordering::SeqCst);
+    if target == 0 {
+        PENDING.store(signal, Ordering::SeqCst);
+    } else if target < 0 || signal == SIGTERM {
+        // SAFETY: kill has no memory-safety preconditions.
+        unsafe { libc::kill(target, signal) };
+    }
+    // Otherwise the child shares the terminal's foreground group and the
+    // terminal sent it the same signal already.
+}
+
+pub fn pending_signal() -> Option<i32> {
+    match PENDING.load(Ordering::SeqCst) {
+        0 => None,
+        signal => Some(signal),
+    }
+}
+
+pub struct JobState;
+
+pub fn spawn(mut cmd: Command) -> io::Result<(Child, JobState)> {
+    let own_group = !in_terminal_foreground();
+    if own_group {
+        cmd.process_group(0);
+    }
+    let child = cmd.spawn()?;
+    let pid = i32::try_from(child.id()).map_err(io::Error::other)?;
+    TARGET.store(if own_group { -pid } else { pid }, Ordering::SeqCst);
+    // A signal that arrived between the caller's last check and now.
+    if let Some(signal) = Some(PENDING.swap(0, Ordering::SeqCst)).filter(|&s| s != 0) {
+        deliver(signal);
+    }
+    Ok((child, JobState))
+}
+
+pub fn finish(_state: JobState) {}
+
+/// Whether stdin is a terminal and this process is in its foreground group.
+fn in_terminal_foreground() -> bool {
+    // SAFETY: isatty, tcgetpgrp and getpgrp only read process state.
+    unsafe { libc::isatty(0) == 1 && libc::tcgetpgrp(0) == libc::getpgrp() }
+}
+
+/// Replaces this process with the command, so that nothing stands between
+/// it and its caller. Returns only on failure.
+pub fn run_direct(mut cmd: Command) -> io::Result<ExitStatus> {
+    Err(cmd.exec())
+}
+
+pub fn exit_like(status: ExitStatus) -> ! {
+    if let Some(code) = status.code() {
+        std::process::exit(code);
+    }
+    match status.signal() {
+        Some(signal) => die_by(signal),
+        None => std::process::exit(1),
+    }
+}
+
+pub fn die_by(signal: i32) -> ! {
+    // The child may have dumped core already; the wrapper should not add a
+    // core of its own when it re-raises the signal.
+    let no_core = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `no_core` is a valid rlimit.
+    unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) };
+    let _ = signal_hook::low_level::emulate_default_handler(signal);
+    // A signal whose default action does not end the process.
+    std::process::exit(128 + signal)
+}
