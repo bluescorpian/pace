@@ -169,9 +169,11 @@ impl Queue<'_> {
                 msg::duration(waited)
             ));
         }
-        // The start is recorded, root process included, before the global
-        // lock is released: a nested copy that cannot see its mark looks for
-        // the root among its ancestors, and must find it there.
+        // The record already says running (see `wait_turn`); the root is
+        // added before the global lock is released: a nested copy that
+        // cannot see its mark looks for the root among its ancestors, and
+        // must find it there. If this write fails or never happens, the job
+        // is still counted while its wrapper lives.
         let running = match child::spawn(&self.opts.command, job.seq()) {
             Ok(running) => running,
             Err(err) => {
@@ -186,7 +188,9 @@ impl Queue<'_> {
             });
         }
         if let Err(err) = locked.write(&record) {
-            msg::warn(format_args!("could not record the job's start ({err})"));
+            msg::warn(format_args!(
+                "could not record the job's root process ({err})"
+            ));
         }
         drop(locked);
         let status = running.wait();
@@ -200,10 +204,12 @@ impl Queue<'_> {
         }
     }
 
-    /// Polls until the job may start, then marks `record` as running.
-    /// Returns how long it waited (None if it started at once) and the
-    /// global lock, still held so that the caller records the start under the
-    /// same lock as the decision.
+    /// Polls until the job may start, then marks `record` as running, on
+    /// disk too, before anything is spawned: a record still saying waiting
+    /// would be skipped as a stale waiter, its memory uncounted, if the
+    /// wrapper died or a write failed after the spawn. Returns how long it
+    /// waited (None if it started at once) and the global lock, still held so
+    /// that the caller records the root under the same lock as the decision.
     fn wait_turn(&self, record: &mut Record) -> Result<(Option<Duration>, Locked<'_>), Stop> {
         let began = Instant::now();
         let mut next_notice: Option<Instant> = None;
@@ -221,6 +227,7 @@ impl Queue<'_> {
                     record.state = State::Running;
                     record.started_ms = Some(now);
                     record.refreshed_ms = now;
+                    locked.write(record)?;
                     return Ok((next_notice.map(|_| began.elapsed()), locked));
                 }
                 Decision::Wait(why) => {
