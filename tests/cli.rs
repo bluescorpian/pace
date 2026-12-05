@@ -479,7 +479,10 @@ fn init(form: &str, dest: &Path) -> PathBuf {
 /// A command that prints whether it runs as a pace job.
 fn job_probe() -> Vec<String> {
     if cfg!(windows) {
-        ["cmd", "/c", "set", "PACE_JOB"].map(String::from).to_vec()
+        // `set PACE` lists every PACE* variable and exits 0 while one is set;
+        // PACE_DIR always is, so it succeeds bare and under pace alike.
+        // (`set PACE_JOB` alone exits 1 when PACE_JOB is unset.)
+        ["cmd", "/c", "set", "PACE"].map(String::from).to_vec()
     } else {
         shell("echo job=${PACE_JOB:-none}")
     }
@@ -487,6 +490,7 @@ fn job_probe() -> Vec<String> {
 
 fn saw_job(stdout: &str) -> bool {
     if cfg!(windows) {
+        assert!(stdout.contains("PACE_DIR="), "probe did not run: {stdout:?}");
         stdout.contains("PACE_JOB=")
     } else {
         assert!(stdout.contains("job="), "probe did not run: {stdout:?}");
@@ -849,7 +853,7 @@ mod cmd_shim {
         cmd
     }
 
-    const PROBE: [&str; 4] = ["cmd", "/c", "set", "PACE_JOB"];
+    const PROBE: [&str; 4] = ["cmd", "/c", "set", "PACE"];
 
     /// A directory holding a `pace.exe` with these bytes, or a copy of
     /// `copy_of` when given.
