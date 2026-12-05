@@ -142,10 +142,10 @@ fn its_own_flags_never_stop_the_command_only_a_missing_command_does() {
             .lines()
             .any(|l| l.contains("warning") && l.contains(flag))
     };
-    for flag in ["--frobnicate", "--priority", "--mem", "--colour"] {
+    for flag in ["--frobnicate", "--mem", "--colour"] {
         assert!(warns(flag), "no warning for {flag}: {stderr}");
     }
-    for flag in ["--name", "--timeout"] {
+    for flag in ["--name", "--priority", "--timeout"] {
         assert!(!warns(flag), "warning for working {flag}: {stderr}");
     }
     let out = run(pace(&dir, "8G/16G").args(["--mem=lots", PACE, "--version"]));
@@ -1232,4 +1232,79 @@ mod unix_limits {
         let mode = std::fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o077, 0, "history readable by others: {mode:o}");
     }
+}
+
+#[test]
+fn the_class_comes_from_the_flag_then_the_environment_then_a_config_pattern() {
+    let dir = state("class-source");
+    let work = scratch("class-source-work");
+    std::fs::write(
+        dir.join("config.toml"),
+        "poll_interval_ms = 50\n[[priority]]\npattern = \"*nightly*\"\nclass = \"bulk\"\n",
+    )
+    .unwrap();
+    let report = |env: Option<&str>, flag: Option<&str>, name: &str| {
+        let mut cmd = pace(&dir, "6G/16G");
+        cmd.current_dir(&work).env("PACE_PRESSURE", "none");
+        match env {
+            Some(v) => cmd.env("PACE_PRIORITY", v),
+            None => cmd.env_remove("PACE_PRIORITY"),
+        };
+        cmd.arg("why");
+        if let Some(f) = flag {
+            cmd.args(["--priority", f]);
+        }
+        cmd.args(["--name", name, PACE, "--version"]);
+        let out = run(&mut cmd);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let report = text(&out.stdout);
+        report
+            .lines()
+            .find(|l| l.starts_with("priority:"))
+            .unwrap_or_else(|| panic!("no priority line: {report}"))
+            .to_owned()
+    };
+    let class = |line: String| line.split([' ', ',']).nth(1).unwrap().to_owned();
+    assert_eq!(class(report(None, None, "build")), "normal");
+    assert_eq!(class(report(None, None, "nightly-e2e")), "bulk");
+    assert_eq!(class(report(Some("urgent"), None, "nightly-e2e")), "urgent");
+    assert_eq!(class(report(Some("urgent"), Some("bulk"), "build")), "bulk");
+}
+
+#[test]
+fn bump_changes_the_class_of_a_waiting_job() {
+    let dir = state("bump");
+    let work = scratch("bump-work");
+    let first = held(&dir, &work, "a", "4G");
+    let second = pace(&dir, "6G/16G")
+        .current_dir(&work)
+        .args(["--priority", "bulk", "--mem", "4G"])
+        .args(shell(&touch("b.ran")))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for("second job to queue", || jobs(&dir) == 2);
+    let class_of = |state: &str| {
+        let listing = text(&run(pace(&dir, "6G/16G").arg("status")).stdout);
+        listing
+            .lines()
+            .find(|l| l.contains(state))
+            .unwrap_or_else(|| panic!("no {state} row: {listing}"))
+            .to_owned()
+    };
+    assert!(class_of("waiting").contains("bulk"));
+    let seq = class_of("waiting")
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
+    let out = run(pace(&dir, "6G/16G").args(["bump", &seq, "urgent"]));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let row = class_of("waiting");
+    assert!(row.contains("urgent") && !row.contains("bulk"), "{row}");
+
+    release(&work, "a");
+    assert!(finish(first).status.success());
+    assert!(finish(second).status.success());
 }

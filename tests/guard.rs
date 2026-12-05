@@ -29,6 +29,7 @@ fn job(seq: u64, state: State, source: MemSource, started_ms: Option<u64>) -> Re
         root: None,
         measured_mem: None,
         runtime_limit_secs: None,
+        expected_duration_ms: None,
         extra: Default::default(),
     }
 }
