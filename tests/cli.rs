@@ -990,16 +990,25 @@ fn a_seen_peak_sets_the_expected_memory_and_why_starts_nothing() {
         text(&out.stderr)
     );
 
-    // `why` starts nothing and records nothing.
-    let before = text(&run(pace(&dir, "6G/16G").arg("history")).stdout);
+    // `why` starts nothing and records nothing. The listing is compared
+    // without its age column, which ticks over between the two reads.
+    let history = || -> Vec<String> {
+        text(&run(pace(&dir, "6G/16G").arg("history")).stdout)
+            .lines()
+            .map(|l| {
+                l.split_once(" ago ")
+                    .map_or(l, |(_, rest)| rest)
+                    .trim_start()
+                    .to_owned()
+            })
+            .collect()
+    };
+    let before = history();
     let touched = work.join("why.ran");
     why(&dir, &work, &shell(&touch("why.ran")));
     assert!(!touched.exists());
     assert_eq!(jobs(&dir), 0);
-    assert_eq!(
-        text(&run(pace(&dir, "6G/16G").arg("history")).stdout),
-        before
-    );
+    assert_eq!(history(), before);
 }
 
 #[test]
