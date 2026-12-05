@@ -5,10 +5,11 @@
 //
 //   [cd DIR &&] [timeout [OPTS] DURATION] HEAVY... [REDIRECTS] [| ANY...]...
 //
-// where HEAVY... matches one of the heavy patterns. The prefix goes
-// immediately before HEAVY, after any `timeout`, so the job starts in the
-// directory `cd` chose and a timeout counts from the start, not from the
-// enqueue. Anything the lexer does not understand fully (command or process
+// where HEAVY... matches one of the heavy patterns. The prefix goes after
+// any `cd`, so the job starts in the directory `cd` chose, and before any
+// `timeout`, so the timeout counts from the job's start, not from the
+// enqueue (pace's history looks past `timeout` to the heavy command,
+// src/identity.rs). Anything the lexer does not understand fully (command or process
 // substitution, a heredoc, a newline, a comment, a subshell, `;`, `||`, `&`,
 // a second `&&`) leaves the line alone, as does an environment assignment
 // before the command.
@@ -57,17 +58,19 @@ export function parsePatterns(text: string): Pattern[] {
     .filter(words => words.length > 0)
 }
 
-/** The line with `binary` inserted before its heavy command, or `undefined`
- *  when the line is not of the simple shape or matches no pattern. */
+/** The line with `binary` inserted before its heavy command or the
+ *  `timeout` wrapping it, or `undefined` when the line is not of the simple
+ *  shape or matches no pattern. */
 export function rewrite(line: string, patterns: readonly Pattern[], binary: string): string | undefined {
-  const at = heavyStart(line, patterns)
+  const at = prefixAt(line, patterns)
   if (at === undefined) return undefined
   return `${line.slice(0, at)}${shellQuote(binary)} ${line.slice(at)}`
 }
 
-/** Where the heavy command starts in `line`, or `undefined` (see the top of
- *  this file). */
-export function heavyStart(line: string, patterns: readonly Pattern[]): number | undefined {
+/** Where the prefix goes in `line`: the start of its heavy command, or of
+ *  the `timeout` wrapping it; `undefined` when the line is left alone (see
+ *  the top of this file). */
+export function prefixAt(line: string, patterns: readonly Pattern[]): number | undefined {
   const tokens = lex(line)
   if (tokens === undefined) return undefined
   let i = 0
@@ -108,7 +111,7 @@ export function heavyStart(line: string, patterns: readonly Pattern[]): number |
   if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(texts[0]!)) return undefined
   if (texts.some(isWatch)) return undefined
   if (!patterns.some(p => matches(p, texts))) return undefined
-  return heavy[0]!.start
+  return words[0]!.start
 }
 
 /** The words after a leading `timeout [OPTS] DURATION`, or all of them when

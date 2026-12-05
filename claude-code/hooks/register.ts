@@ -18,7 +18,7 @@
 // is never run a second time.
 
 import type { AgentInfo, EngineInterface, Register, ToolCallResult } from 'claude-code'
-import { DEFAULT_PATTERNS, heavyStart, parsePatterns, rewrite, shellQuote } from './line'
+import { DEFAULT_PATTERNS, prefixAt, parsePatterns, rewrite, shellQuote } from './line'
 
 /** Calls whose served run has started, by tool_use_id: never run again. */
 const serving = new Set<string>()
@@ -34,7 +34,7 @@ export const register: Register = (on, options) => {
   on('tool.run', { tool: 'Bash' }, async ($, e, next) => {
     if (e.tool !== 'Bash' || (await $.env.get('PACE')) === '0') return next(e)
     // Cheapest test first: most lines are not heavy.
-    if (heavyStart(e.command, patterns) === undefined) return next(e)
+    if (prefixAt(e.command, patterns) === undefined) return next(e)
     if (found === undefined || !(await isFile($, found))) found = await locate($, configured)
     if (found === undefined) return next(e)
     let command = rewrite(e.command, patterns, found)!

@@ -13,9 +13,10 @@ auto mode's classifier. The mod keeps no allow list and gives no verdict.
 It acts only once a call has been allowed:
 
 1. If the line has a simple shape and matches a heavy pattern, it runs
-   under pace instead, with pace's absolute path in front of the heavy
-   command, after any `cd` and `timeout`:
-   `cd web && timeout 600 /home/you/.cargo/bin/pace pnpm test 2>&1 | tail -50`.
+   under pace instead, with pace's absolute path after any `cd` and in
+   front of any `timeout`, so the timeout counts from when the command
+   starts, not while it waits in the queue:
+   `cd web && /home/you/.cargo/bin/pace timeout 600 pnpm test 2>&1 | tail -50`.
    The shape is one command, optionally after a leading `cd DIR &&` and a
    `timeout`, optionally followed by redirections and pipes. Any other line
    runs as typed: `a && b`, `a; b`, `CI=1 pnpm test`, `$(...)`, heredocs,
