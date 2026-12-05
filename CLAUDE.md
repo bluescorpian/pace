@@ -11,8 +11,9 @@ this host and, check-only, for `x86_64-pc-windows-msvc` and
 `aarch64-apple-darwin`, the tests, actionlint, and shellcheck on the
 shell shim. The toolchain and its cross targets are pinned in
 `rust-toolchain.toml`, which both the flake and CI's rustup read. CI
-(`.github/workflows/ci.yml`) runs on Linux, macOS and Windows; the repo
-has no remote yet, so CI has never run.
+(`.github/workflows/ci.yml`) runs on Linux, macOS and Windows on every
+push to `origin`; the local gate only type-checks macOS and Windows, so
+OS-specific code is verified by pushing its branch and reading that run.
 
 ## Durable facts
 
