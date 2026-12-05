@@ -21,6 +21,13 @@ pub fn tree(_root: u32) -> io::Result<super::TreeUsage> {
     ))
 }
 
+pub fn cpu_times() -> io::Result<super::CpuTimes> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "CPU use is not readable on this OS",
+    ))
+}
+
 /// No pressure reading on this OS (see `sys::pressure`).
 pub fn pressure() -> Option<f64> {
     None

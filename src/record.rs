@@ -23,7 +23,10 @@ use serde::{Deserialize, Serialize};
 ///
 /// 3: waiters are ordered by priority class, aging, expected duration, the
 /// starvation limit and the fast lane (decisions 19 to 23), not by arrival.
-pub const RULES: u32 = 3;
+///
+/// 4: CPU holds starts too, by the `cpu_rule` setting (decision 16), and a
+/// job's typical cores are on its record.
+pub const RULES: u32 = 4;
 
 /// A process, identified so that a reused pid is not mistaken for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +171,13 @@ pub struct Record {
     /// no. Added in rules 3.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_nearby: Option<bool>,
+    /// The cores the job is expected to use: the mean, over its recent
+    /// runs, of the cores each used on average (decision 16). Unknown for a
+    /// job never seen, and in a record from before rules 4: such a job
+    /// books every core under the reserve rule, and counts as every core
+    /// while it settles under the live rule. Added in rules 4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typical_cores: Option<f64>,
     /// Fields this version does not know, from a newer one: kept as read
     /// and written back unchanged.
     #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]

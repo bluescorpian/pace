@@ -12,6 +12,8 @@
 //!                                known amounts of memory, and the run's totals
 //! probe stop-tree                whether stopping a job's tree (the runtime
 //!                                limit) ends it and spares the caller
+//! probe cpu                      the machine's CPU reading (slice 5), and
+//!                                the priority a job and its child run at
 //! probe all PACE_BINARY          every probe above
 //! ```
 //!
@@ -43,9 +45,19 @@ fn main() {
             kill_tree(pace);
             tree_memory();
             stop_tree();
+            cpu();
         }
         Some("tree-memory") => tree_memory(),
         Some("stop-tree") => stop_tree(),
+        Some("cpu") => cpu(),
+        // priority FILE: write this process's priority to FILE, and have a
+        // child started plainly write its own to FILE.child.
+        Some("priority") => {
+            let file = arg(1).unwrap();
+            fs::write(file, own_priority()).unwrap();
+            let _ = helper(&["priority-leaf", &format!("{file}.child")]).status();
+        }
+        Some("priority-leaf") => fs::write(arg(1).unwrap(), own_priority()).unwrap(),
         Some("alloc") => {
             // alloc READY MB [CHILD_MB]: hold MB of touched memory, start a
             // grandchild holding CHILD_MB, then say so in READY.
@@ -93,7 +105,7 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "usage: probe capacity | start-time | lock-release | kill-tree PACE | tree-memory | stop-tree | all PACE"
+                "usage: probe capacity | start-time | lock-release | kill-tree PACE | tree-memory | stop-tree | cpu | all PACE"
             );
             std::process::exit(2);
         }
@@ -381,7 +393,7 @@ fn alloc_job(name: &str, root_mb: &str, child_mb: &str) -> Option<(pace::child::
         root_mb.into(),
         child_mb.into(),
     ];
-    let job = match pace::child::spawn(&command, 0) {
+    let job = match pace::child::spawn(&command, 0, &pace::child::Setup::default()) {
         Ok(job) => job,
         Err(err) => {
             say(name, format_args!("FAILED to start the job: {err}"));
@@ -486,4 +498,90 @@ fn stop_tree() {
         ),
     );
     let _ = fs::remove_dir_all(dir);
+}
+
+/// The machine's CPU use over half a second, and whether a job started
+/// with lowered priority (decision 18) runs lowered, and its child too.
+fn cpu() {
+    let cores = std::thread::available_parallelism().map_or(0, |n| n.get());
+    match sys::cpu_times() {
+        Ok(before) => {
+            sleep(Duration::from_millis(500));
+            match sys::cpu_times() {
+                Ok(after) => {
+                    let busy = after.busy.saturating_sub(before.busy);
+                    let total = after.total.saturating_sub(before.total);
+                    say(
+                        "cpu",
+                        format_args!(
+                            "{cores} cores; over 0.5s {busy} of {total} units busy ({:.1} cores)",
+                            if total == 0 {
+                                0.0
+                            } else {
+                                busy as f64 / total as f64 * cores as f64
+                            }
+                        ),
+                    );
+                }
+                Err(err) => say("cpu", format_args!("FAILED second reading: {err}")),
+            }
+        }
+        Err(err) => say("cpu", format_args!("FAILED to read CPU times: {err}")),
+    }
+    say(
+        "cpu",
+        format_args!("this process: priority {}", own_priority()),
+    );
+    let dir = scratch("cpu");
+    let file = dir.join("priority");
+    let command: Vec<OsString> = vec![
+        std::env::current_exe().unwrap().into(),
+        "priority".into(),
+        file.clone().into(),
+    ];
+    let setup = pace::child::Setup {
+        env: vec![],
+        nice: Some(10),
+    };
+    match pace::child::spawn(&command, 0, &setup) {
+        Ok(job) => {
+            let (ended, ()) = job.wait(|| ());
+            let read = |p: &Path| fs::read_to_string(p).unwrap_or_else(|e| format!("unread ({e})"));
+            let mut child = file.as_os_str().to_owned();
+            child.push(".child");
+            say(
+                "cpu",
+                format_args!(
+                    "job started at nice 10: priority {}; its child: {}; status {:?}",
+                    read(&file),
+                    read(Path::new(&child)),
+                    ended.status.map(|s| s.code())
+                ),
+            );
+        }
+        Err(err) => say("cpu", format_args!("FAILED to start the job: {err}")),
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// This process's nice value on Unix; its priority class on Windows
+/// (0x4000 is below normal, 0x20 normal).
+#[cfg(unix)]
+fn own_priority() -> String {
+    // SAFETY: getpriority has no memory-safety preconditions.
+    let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+    format!("nice {nice}")
+}
+
+#[cfg(windows)]
+fn own_priority() -> String {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetPriorityClass};
+    // SAFETY: the pseudo-handle is always valid.
+    let class = unsafe { GetPriorityClass(GetCurrentProcess()) };
+    format!("class {class:#x}")
+}
+
+#[cfg(not(any(unix, windows)))]
+fn own_priority() -> String {
+    "unknown".into()
 }

@@ -87,10 +87,27 @@ pub struct Job {
     os: os::JobState,
 }
 
+/// How a job's root is started beyond its command.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Setup {
+    /// Variables added to the environment it inherits.
+    pub env: Vec<(OsString, OsString)>,
+    /// Run it at lowered CPU priority (decision 18): on Unix at this nice
+    /// value, which its processes inherit; on Windows in the below-normal
+    /// priority class, which its children inherit, whatever the value.
+    /// None: normal priority.
+    pub nice: Option<i32>,
+}
+
 /// Starts `command` as job `seq`.
-pub fn spawn(command: &[OsString], seq: u64) -> io::Result<Job> {
+pub fn spawn(command: &[OsString], seq: u64, setup: &Setup) -> io::Result<Job> {
     let mut cmd = Command::new(os::resolve(&command[0]));
-    cmd.args(&command[1..]).env(JOB_ENV, seq.to_string());
+    cmd.args(&command[1..])
+        .envs(setup.env.iter().map(|(k, v)| (k, v)))
+        .env(JOB_ENV, seq.to_string());
+    if let Some(nice) = setup.nice {
+        os::lower_priority(&mut cmd, nice);
+    }
     let (child, os) = os::spawn(cmd)?;
     Ok(Job { child, os })
 }

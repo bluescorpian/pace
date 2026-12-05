@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::cpu::CpuRule;
 use crate::priority::Pattern;
 use crate::record::Priority;
 use crate::size::ByteSize;
@@ -183,6 +184,52 @@ pub struct Settings {
     /// see [`crate::priority`] for the pattern syntax. `--priority` and
     /// `PACE_PRIORITY` take precedence. Starting value: none.
     pub priority: Vec<Pattern>,
+
+    /// Which rule holds starts for CPU (decision 16): `reserve`, `live` or
+    /// `off`. Under `reserve` each job books the mean cores its recent runs
+    /// used, rounded up (a job never seen books every core), and a job
+    /// starts only if its booking fits beside the others'. Under `live` a
+    /// job starts while measured CPU use, counting jobs started in the last
+    /// `cpu_settle_secs` at their typical size, is under `cpu_line_pct`.
+    /// `off` leaves CPU out and admits by memory alone. Starting value
+    /// `reserve`: the spec ships it first, until the replay on Harry's
+    /// desktop (examples/replay.rs) shows him both and he sets the default.
+    pub cpu_rule: CpuRule,
+
+    /// Under the live rule, the line measured CPU use must be under for a
+    /// job to start, in percent of the machine's cores. Starting value 80:
+    /// headroom for the person at the machine and for jobs that burst above
+    /// their mean, which a reading taken over a second does not see.
+    pub cpu_line_pct: f64,
+
+    /// Under the live rule, for how many seconds after its start a job is
+    /// counted at its typical size on top of the measured reading, since its
+    /// own use does not show in that reading yet: a reading spans the last
+    /// poll, and a job spends its first seconds starting up (loading a
+    /// runtime, resolving dependencies) before its workers spin up.
+    /// Starting value 10.
+    pub cpu_settle_secs: u64,
+
+    /// The shortest span, in milliseconds, over which the machine's CPU use
+    /// is measured when no earlier reading is at hand (a job's first poll,
+    /// `pace why`): use is the share of time the cores were busy between two
+    /// readings, and a span much shorter than this is mostly noise.
+    /// Starting value 250.
+    pub cpu_window_ms: u64,
+
+    /// Whether jobs run at lowered CPU priority (decision 18), so that the
+    /// person at the machine, and whatever runs outside the tool, keep
+    /// their share when jobs fill every core. On Unix the job's root is
+    /// given the nice value `nice_level`, which its processes inherit; on
+    /// Windows it is started in the below-normal priority class, which its
+    /// children inherit. Starting value true.
+    pub lower_priority: bool,
+
+    /// The nice value jobs run at on Unix when `lower_priority` is on, from
+    /// 1 (barely lowered) to 19 (lowest). Starting value 10, the increment
+    /// nice(1) applies when given none. Windows has one below-normal class
+    /// and ignores this.
+    pub nice_level: i32,
 }
 
 impl Default for Settings {
@@ -212,6 +259,12 @@ impl Default for Settings {
             fast_lane_secs: 60,
             fast_lane_mem: ByteSize(1 << 30),
             priority: vec![],
+            cpu_rule: CpuRule::Reserve,
+            cpu_line_pct: 80.0,
+            cpu_settle_secs: 10,
+            cpu_window_ms: 250,
+            lower_priority: true,
+            nice_level: 10,
         }
     }
 }
@@ -243,6 +296,15 @@ impl Settings {
 
     pub fn stop_grace(&self) -> Duration {
         Duration::from_secs(self.stop_grace_secs)
+    }
+
+    pub fn cpu_window(&self) -> Duration {
+        Duration::from_millis(self.cpu_window_ms.max(10))
+    }
+
+    /// The nice value jobs start at; None: they run at normal priority.
+    pub fn nice(&self) -> Option<i32> {
+        self.lower_priority.then(|| self.nice_level.clamp(1, 19))
     }
 
     /// None: aging is off.

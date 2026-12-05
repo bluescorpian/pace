@@ -23,6 +23,32 @@ pub fn memory() -> io::Result<Capacity> {
     })
 }
 
+pub fn cpu_times() -> io::Result<super::CpuTimes> {
+    parse_cpu_times(&std::fs::read_to_string("/proc/stat")?)
+        .ok_or_else(|| io::Error::other("/proc/stat has no readable cpu line"))
+}
+
+/// The machine-wide `cpu` line of `/proc/stat` (proc_stat(5)): `cpu user
+/// nice system idle iowait irq softirq steal guest guest_nice`, in clock
+/// ticks. Guest time is already counted in user and nice (the kernel's
+/// `account_guest_time`; the man page does not say), so it is left out of
+/// the sum. Idle and iowait are the time not busy. Older kernels
+/// have fewer fields; missing ones count as zero.
+fn parse_cpu_times(text: &str) -> Option<super::CpuTimes> {
+    let line = text.lines().find_map(|l| l.strip_prefix("cpu "))?;
+    let fields: Vec<u64> = line
+        .split_whitespace()
+        .map(|f| f.parse().ok())
+        .collect::<Option<_>>()?;
+    let field = |i: usize| fields.get(i).copied().unwrap_or(0);
+    let total: u64 = (0..8).map(field).sum();
+    let idle = field(3) + field(4);
+    (fields.len() >= 4).then(|| super::CpuTimes {
+        busy: total.saturating_sub(idle),
+        total,
+    })
+}
+
 pub fn pressure() -> Option<f64> {
     let text = std::fs::read_to_string("/proc/pressure/memory").ok()?;
     parse_pressure(&text)

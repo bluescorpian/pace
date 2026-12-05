@@ -1,6 +1,7 @@
 //! What history says about a job: the memory it is expected to need
-//! (decision 11), how long it is expected to run (decision 20) and how long
-//! it may run (decision 24). Pure functions of the recorded runs, the job's
+//! (decision 11), the cores it is expected to use (decision 16), how long
+//! it is expected to run (decision 20) and how long it may run (decision
+//! 24). Pure functions of the recorded runs, the job's
 //! identity and the settings.
 
 use std::time::Duration;
@@ -63,6 +64,34 @@ pub fn expected_mem(
         bytes: settings.default_mem.0,
         from: MemFrom::Default,
     }
+}
+
+/// A job's typical cores: the mean of the cores each of `runs` recent runs
+/// found in `tier` used on average.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoresEstimate {
+    pub cores: f64,
+    pub tier: Tier,
+    pub runs: usize,
+}
+
+/// The cores a job is expected to use (decision 16): the mean, over its
+/// recent runs in the nearest tier that has any, of the cores each used on
+/// average. Fast failures and runs whose CPU was not measured are not
+/// counted. None for a job never seen.
+pub fn typical_cores(runs: &[Run], id: &Identity, settings: &Settings) -> Option<CoresEstimate> {
+    Tier::ALL.into_iter().find_map(|tier| {
+        let cores: Vec<f64> = recent(runs, id, tier, settings, |r| {
+            !r.fast_failure(settings) && r.mean_cores.is_some_and(f64::is_finite)
+        })
+        .filter_map(|r| r.mean_cores)
+        .collect();
+        (!cores.is_empty()).then(|| CoresEstimate {
+            cores: cores.iter().sum::<f64>() / cores.len() as f64,
+            tier,
+            runs: cores.len(),
+        })
+    })
 }
 
 /// A job's expected duration: the median of the durations of `runs` recent

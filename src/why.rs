@@ -8,6 +8,7 @@ use std::io::{self, Write};
 use std::time::Duration;
 
 use crate::capacity;
+use crate::cpu::{self, Budget, CpuRule};
 use crate::decide::{Decision, decide};
 use crate::guard::{self, Verdict};
 use crate::msg;
@@ -16,7 +17,8 @@ use crate::paths;
 use crate::priority;
 use crate::record::{ProcId, State, now_ms};
 use crate::run::{
-    Plan, RunOpts, Why, describe_duration, describe_held, describe_limit, describe_mem,
+    Plan, RunOpts, Why, describe_cores, describe_duration, describe_held, describe_limit,
+    describe_mem,
 };
 use crate::settings::Settings;
 use crate::size;
@@ -43,6 +45,7 @@ pub fn why(opts: &RunOpts) -> Result<(), String> {
     };
     let capacity = capacity::read()?;
     let pressure = capacity::pressure();
+    let reading = cpu::read(&settings, &mut cpu::Meter::default());
     let now = now_ms();
     let me = plan.record(u64::MAX, ProcId { pid: 0, start: 0 }, now);
 
@@ -86,6 +89,14 @@ pub fn why(opts: &RunOpts) -> Result<(), String> {
         describe_mem(&plan.mem, &settings)
     )
     .ok();
+    if settings.cpu_rule != CpuRule::Off {
+        writeln!(
+            out,
+            "typical cores: {}",
+            describe_cores(plan.cores.as_ref(), reading.cores, &settings)
+        )
+        .ok();
+    }
     match plan.limit.after {
         Some(after) => writeln!(
             out,
@@ -112,6 +123,32 @@ pub fn why(opts: &RunOpts) -> Result<(), String> {
         if holding.len() == 1 { "" } else { "s" },
     )
     .ok();
+    let budget = Budget::new(reading, &holding, now, &settings);
+    let cpu_line = match settings.cpu_rule {
+        CpuRule::Off => "cpu: left out of the decision (cpu_rule = \"off\")".to_string(),
+        _ if reading.cores == 0 => {
+            "cpu: the number of cores is unknown; CPU is left out of the decision".to_string()
+        }
+        CpuRule::Reserve => format!(
+            "cpu: reserve rule; {:.0} of {} cores booked by running jobs",
+            f64::from(reading.cores) - budget.free,
+            reading.cores
+        ),
+        CpuRule::Live => match reading.busy {
+            Some(busy) => format!(
+                "cpu: live rule; {busy:.1} of {} cores in use, {:.1} counting jobs that have just \
+                 started; starts wait from {:.1} ({}% of cores)",
+                reading.cores,
+                budget.line().0 - budget.free,
+                budget.line().0,
+                settings.cpu_line_pct
+            ),
+            None => "cpu: live rule, but CPU use is not readable here; CPU is left out of the \
+                     decision"
+                .to_string(),
+        },
+    };
+    writeln!(out, "{cpu_line}").ok();
     let floor = guard::pressure_floor(capacity, &settings);
     match pressure {
         Some(pct) => writeln!(
@@ -129,7 +166,7 @@ pub fn why(opts: &RunOpts) -> Result<(), String> {
     }
     .ok();
 
-    let verdict = match decide(&records, &me, capacity, now, &settings) {
+    let verdict = match decide(&records, &me, capacity, reading, now, &settings) {
         Decision::Wait(waiting) => format!("would wait: {}", Why::Memory(waiting).describe()),
         Decision::Start => {
             match guard::check(&records, &me, capacity, pressure, now, None, &settings) {

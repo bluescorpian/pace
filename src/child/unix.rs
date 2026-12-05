@@ -87,6 +87,23 @@ pub fn resolve(program: &OsStr) -> OsString {
     program.to_owned()
 }
 
+/// Sets the child's nice value in the child itself, between fork and exec:
+/// Linux keeps a nice value per thread, so setting it on the child's pid
+/// from outside would reach only its first thread, and only once it runs;
+/// set before exec, while the child has one thread, it holds for the
+/// program and everything it starts, which inherit it (setpriority(2)).
+/// Failing to lower it does not stop the command.
+pub fn lower_priority(cmd: &mut Command, nice: i32) {
+    // SAFETY: the closure only calls setpriority, a system call that is
+    // async-signal-safe and allocates nothing.
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::setpriority(libc::PRIO_PROCESS, 0, nice);
+            Ok(())
+        });
+    }
+}
+
 pub struct JobState {
     own_group: bool,
 }

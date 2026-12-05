@@ -51,13 +51,47 @@ fn sysctl_u64(name: &CStr) -> io::Result<u64> {
     Ok(value)
 }
 
-fn vm_statistics() -> io::Result<libc::vm_statistics64> {
-    // One send right for the life of the process: each `mach_host_self` call
-    // adds a reference, and waiters read memory every poll.
+/// The host port. One send right for the life of the process: each
+/// `mach_host_self` call adds a reference, and waiters read memory and CPU
+/// every poll.
+fn host() -> libc::mach_port_t {
     static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
     #[allow(deprecated)] // libc points at the `mach2` crate; the call is the same.
     // SAFETY: no arguments; returns a port name.
-    let host = *HOST.get_or_init(|| unsafe { libc::mach_host_self() });
+    *HOST.get_or_init(|| unsafe { libc::mach_host_self() })
+}
+
+/// `HOST_CPU_LOAD_INFO`: ticks spent in each of the user, system, idle and
+/// nice states, cumulative since boot and summed over every processor (XNU
+/// osfmk/mach/host_info.h, osfmk/kern/host.c). The counters are 32 bits
+/// and can wrap; a reading across a wrap is discarded by `cpu::Meter`.
+pub fn cpu_times() -> io::Result<super::CpuTimes> {
+    // SAFETY: an all-zero host_cpu_load_info is valid (plain integers).
+    let mut info: libc::host_cpu_load_info = unsafe { zeroed() };
+    let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
+    // SAFETY: `info` holds `count` integers, as HOST_CPU_LOAD_INFO requires.
+    let rc = unsafe {
+        libc::host_statistics(
+            host(),
+            libc::HOST_CPU_LOAD_INFO,
+            (&raw mut info).cast(),
+            &mut count,
+        )
+    };
+    if rc != libc::KERN_SUCCESS {
+        return Err(io::Error::other(format!("host_statistics failed ({rc})")));
+    }
+    let tick = |state: libc::c_int| u64::from(info.cpu_ticks[state as usize]);
+    let busy =
+        tick(libc::CPU_STATE_USER) + tick(libc::CPU_STATE_SYSTEM) + tick(libc::CPU_STATE_NICE);
+    Ok(super::CpuTimes {
+        busy,
+        total: busy + tick(libc::CPU_STATE_IDLE),
+    })
+}
+
+fn vm_statistics() -> io::Result<libc::vm_statistics64> {
+    let host = host();
     // SAFETY: an all-zero vm_statistics64 is valid (plain integers).
     let mut stats: libc::vm_statistics64 = unsafe { zeroed() };
     let mut count = libc::HOST_VM_INFO64_COUNT;

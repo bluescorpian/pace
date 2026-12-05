@@ -51,6 +51,26 @@ pub fn memory() -> io::Result<Capacity> {
     os::memory()
 }
 
+/// Cumulative CPU time of the whole machine, in an OS-specific unit:
+/// time the cores were busy, and all time they were counted over. Only the
+/// differences between two readings mean anything (see `cpu::Meter`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CpuTimes {
+    pub busy: u64,
+    pub total: u64,
+}
+
+/// The machine's cumulative CPU times, summed over every core:
+///
+/// - Linux: the `cpu` line of `/proc/stat`, in clock ticks; idle and
+///   waiting for I/O are not busy, and steal is counted in the total.
+/// - macOS: `host_statistics` with `HOST_CPU_LOAD_INFO`, in ticks; idle is
+///   not busy.
+/// - Windows: `GetSystemTimes`, in 100 ns units; idle is not busy.
+pub fn cpu_times() -> io::Result<CpuTimes> {
+    os::cpu_times()
+}
+
 /// Memory pressure, in percent: on Linux the `some avg10` figure of
 /// `/proc/pressure/memory` (PSI), the share of the last ten seconds in which
 /// at least one task stalled waiting for memory. None elsewhere, and where

@@ -409,6 +409,8 @@ fn unreadable(seq: u64, expected_mem: u64) -> Record {
         runtime_limit_secs: None,
         expected_duration_ms: None,
         history_nearby: None,
+        // Unknown: it books every core, as a job never seen does.
+        typical_cores: None,
         extra: Default::default(),
     }
 }

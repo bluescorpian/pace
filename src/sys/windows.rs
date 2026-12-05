@@ -13,7 +13,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetExitCodeProcess, GetProcessTimes, GetSystemTimes, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 use super::{MAX_DEPTH, Probe};
@@ -51,6 +52,24 @@ pub fn tree(_root: u32) -> io::Result<super::TreeUsage> {
         io::ErrorKind::Unsupported,
         "use the job object",
     ))
+}
+
+/// `GetSystemTimes`: idle, kernel and user time summed over every
+/// processor, in 100 ns units. Kernel time includes idle time.
+pub fn cpu_times() -> io::Result<super::CpuTimes> {
+    let mut idle = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: three valid FILETIMEs to fill.
+    if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    let total = ticks(kernel) + ticks(user);
+    Ok(super::CpuTimes {
+        busy: total.saturating_sub(ticks(idle)),
+        total,
+    })
 }
 
 /// No pressure reading on this OS (see `sys::pressure`).

@@ -24,7 +24,7 @@ use windows_sys::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, INFINITE, OpenProcess,
+    BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentProcessId, INFINITE, OpenProcess,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::core::BOOL;
@@ -77,6 +77,15 @@ pub fn resolve(program: &OsStr) -> OsString {
         }
     }
     program.to_owned()
+}
+
+/// Starts the child in the below-normal priority class. A process started
+/// without a priority class flag by one in that class gets it too, so the
+/// whole tree runs below normal (CreateProcess, Process Creation Flags).
+/// Windows has no finer levels to map `nice` onto.
+pub fn lower_priority(cmd: &mut Command, _nice: i32) {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
 }
 
 pub struct JobState {

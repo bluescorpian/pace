@@ -15,9 +15,12 @@ use std::time::{Duration, Instant};
 
 use crate::capacity;
 use crate::child::{self, JOB_ENV};
-use crate::decide::{Decision, Waiting, decide};
+use crate::cpu::{self, CpuRule};
+use crate::decide::{CpuWait, Decision, Waiting, decide};
 use crate::duration;
-use crate::estimate::{self, DurationEstimate, Limit, LimitFrom, MemEstimate, MemFrom};
+use crate::estimate::{
+    self, CoresEstimate, DurationEstimate, Limit, LimitFrom, MemEstimate, MemFrom,
+};
 use crate::guard::{self, Held, Verdict};
 use crate::history::{self, Run};
 use crate::identity::{Identity, Tier};
@@ -104,6 +107,7 @@ pub struct Plan {
     pub identity: Identity,
     pub class: Class,
     pub mem: MemEstimate,
+    pub cores: Option<CoresEstimate>,
     pub duration: Option<DurationEstimate>,
     pub limit: Limit,
 }
@@ -120,12 +124,14 @@ impl Plan {
         let identity = opts.identity();
         let class = opts.class(&identity, settings);
         let mem = estimate::expected_mem(&runs, &identity, opts.mem, settings);
+        let cores = estimate::typical_cores(&runs, &identity, settings);
         let duration = estimate::expected_duration(&runs, &identity, settings);
         let limit = estimate::runtime_limit(&runs, &identity, opts.timeout(), settings);
         Plan {
             identity,
             class,
             mem,
+            cores,
             duration,
             limit,
         }
@@ -169,6 +175,7 @@ impl Plan {
                 .duration
                 .map(|d| u64::try_from(d.duration.as_millis()).unwrap_or(u64::MAX)),
             history_nearby: Some(self.history_nearby()),
+            typical_cores: self.cores.map(|c| c.cores),
             extra: Default::default(),
         }
     }
@@ -186,6 +193,29 @@ pub fn describe_mem(mem: &MemEstimate, settings: &Settings) -> String {
             tier.describe()
         ),
         MemFrom::Default => "the default for a job never seen".into(),
+    }
+}
+
+/// How `pace why` describes a job's typical cores and what it books or
+/// counts as under the CPU rule, on a machine of `cores` cores.
+pub fn describe_cores(estimate: Option<&CoresEstimate>, cores: u32, settings: &Settings) -> String {
+    let typical = match estimate {
+        Some(c) => format!(
+            "{:.1}, the mean of {} recent run{} {}",
+            c.cores,
+            c.runs,
+            if c.runs == 1 { "" } else { "s" },
+            c.tier.describe()
+        ),
+        None => "unknown: never seen".into(),
+    };
+    let books = cpu::booking(estimate.map(|c| c.cores), cores);
+    match settings.cpu_rule {
+        CpuRule::Reserve => format!("{typical}; books {books} of {cores} cores"),
+        CpuRule::Live if estimate.is_none() => {
+            format!("{typical}; counts as all {cores} cores while it starts up")
+        }
+        CpuRule::Live | CpuRule::Off => typical,
     }
 }
 
@@ -341,7 +371,7 @@ impl Queue<'_> {
     /// Waits for admission, runs the command, leaves the queue and exits the
     /// way the command did.
     fn wait_and_run(&self, job: Job, mut record: Record, plan: Plan) -> ! {
-        let (waited, locked) = match self.wait_turn(&mut record) {
+        let (waited, reading, locked) = match self.wait_turn(&mut record) {
             Ok(admitted) => admitted,
             Err(Interrupted(signal)) => {
                 self.leave(job);
@@ -367,7 +397,11 @@ impl Queue<'_> {
         // cannot see its mark looks for the root among its ancestors, and
         // must find it there. If this write fails or never happens, the job
         // is still counted while its wrapper lives.
-        let running = match child::spawn(&self.opts.command, job.seq()) {
+        let setup = child::Setup {
+            env: self.job_env(&record, reading),
+            nice: self.settings.nice(),
+        };
+        let running = match child::spawn(&self.opts.command, job.seq(), &setup) {
             Ok(running) => running,
             Err(err) => {
                 locked.remove(job);
@@ -441,6 +475,18 @@ impl Queue<'_> {
                 std::process::exit(1)
             }
         }
+    }
+
+    /// What the job is told about its cores (decision 17): under the reserve
+    /// rule, its booking in `PACE_CORES` and the tool variables the caller
+    /// has not set; nothing under the other rules, or when the machine's
+    /// cores are unknown.
+    fn job_env(&self, record: &Record, reading: cpu::Reading) -> Vec<(OsString, OsString)> {
+        if self.settings.cpu_rule != CpuRule::Reserve || reading.cores == 0 {
+            return vec![];
+        }
+        let booking = cpu::booking(record.typical_cores, reading.cores);
+        cpu::job_env(booking, |name| std::env::var_os(name).is_some())
     }
 
     /// Waits for the job while sampling its tree beside it, keeping the
@@ -517,15 +563,23 @@ impl Queue<'_> {
     /// disk too, before anything is spawned: a record still saying waiting
     /// would be skipped as a stale waiter, its memory uncounted, if the
     /// wrapper died or a write failed after the spawn. Returns how long it
-    /// waited (None if it started at once) and the global lock, still held so
-    /// that the caller records the root under the same lock as the decision.
-    fn wait_turn(&self, record: &mut Record) -> Result<(Option<Duration>, Locked<'_>), Stop> {
+    /// waited (None if it started at once), the CPU reading it was admitted
+    /// on, and the global lock, still held so that the caller records the
+    /// root under the same lock as the decision.
+    #[allow(clippy::type_complexity)]
+    fn wait_turn(
+        &self,
+        record: &mut Record,
+    ) -> Result<(Option<Duration>, cpu::Reading, Locked<'_>), Stop> {
         let began = Instant::now();
+        let mut meter = cpu::Meter::default();
         let mut next_notice: Option<Instant> = None;
         // When the guards began holding this job while nothing else ran
         // (decision 12a).
         let mut lone_held_since: Option<u64> = None;
         loop {
+            // Outside the global lock: measuring CPU use can take a moment.
+            let reading = cpu::read(self.settings, &mut meter);
             let locked = self.lock()?;
             // Take in what `pace bump` changed since the last poll.
             locked.reload(record);
@@ -536,7 +590,7 @@ impl Queue<'_> {
                 .collect();
             let capacity = capacity::read().map_err(io::Error::other)?;
             let now = now_ms();
-            let why = match decide(&records, record, capacity, now, self.settings) {
+            let why = match decide(&records, record, capacity, reading, now, self.settings) {
                 Decision::Wait(waiting) => {
                     lone_held_since = None;
                     Some(Why::Memory(waiting))
@@ -582,7 +636,7 @@ impl Queue<'_> {
                         r.started_ms = Some(now);
                         r.refreshed_ms = now;
                     })?;
-                    return Ok((next_notice.map(|_| began.elapsed()), locked));
+                    return Ok((next_notice.map(|_| began.elapsed()), reading, locked));
                 }
                 Some(why) => {
                     locked.update(record, |r| r.refreshed_ms = now)?;
@@ -674,6 +728,36 @@ impl Why {
                     n => format!("; {n} jobs ahead"),
                 }
             ),
+            Why::Memory(Waiting {
+                cpu: Some(cpu),
+                running,
+                ahead,
+                ..
+            }) => {
+                let running = match running {
+                    1 => "1 running job".to_string(),
+                    n => format!("{n} running jobs"),
+                };
+                let ahead = match ahead {
+                    0 => String::new(),
+                    1 => ", 1 job ahead".to_string(),
+                    n => format!(", {n} jobs ahead"),
+                };
+                match cpu {
+                    CpuWait::Reserve { need, free, cores } => format!(
+                        "books {need:.0} of {cores} cores, {:.0} free after {running}{ahead}",
+                        free.max(0.0)
+                    ),
+                    CpuWait::Live {
+                        busy,
+                        counted,
+                        line,
+                    } => format!(
+                        "CPU use is {busy:.1} cores, {counted:.1} counting jobs that have just \
+                         started{ahead}, and starts wait while it is at or over {line:.1}"
+                    ),
+                }
+            }
             Why::Memory(why) => {
                 let running = match why.running {
                     1 => "1 running job".to_string(),

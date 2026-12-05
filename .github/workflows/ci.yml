@@ -37,7 +37,7 @@ jobs:
 
       - run: cargo build --locked --all-targets
 
-      # The probes (slices 1 and 2): they report, they do not fail the build.
+      # The probes (slices 1, 2 and 5): they report, they do not fail the build.
       # Read their output beside the OS's own memory figures below.
       - name: Probes
         run: |
