@@ -27,5 +27,6 @@ OS-specific code is verified by pushing its branch and reading that run.
   the compatibility rules at the top of `src/record.rs`.
 - OS behaviour the design rests on is probed by `examples/probe.rs`, which
   CI runs on each OS and which reports rather than asserts.
-- Load tests and benchmarks run on Harry's desktop, never on the laptop he
-  works on (`docs/design/decisions.md`, fourth round).
+- Load tests and benchmarks, the CPU-rule replay (`examples/replay.rs`)
+  among them, run on Harry's desktop, never on the laptop he works on
+  (`docs/design/decisions.md`, fourth round).
