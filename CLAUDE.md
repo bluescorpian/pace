@@ -15,6 +15,14 @@ shell shim. The toolchain and its cross targets are pinned in
 push to `origin`; the local gate only type-checks macOS and Windows, so
 OS-specific code is verified by pushing its branch and reading that run.
 
+## Release
+
+`.github/workflows/release.yml` builds the archives on a `v*` tag, or on
+`workflow_dispatch` from any branch (artifacts only, no release). Its
+`install` job installs them with the README's Install steps and runs
+`scripts/release-smoke.py` (slice 1's done-check) on fresh runners: a
+change to either the archive names or those steps changes both files.
+
 ## Durable facts
 
 - State is one directory: `PACE_DIR`, else the OS's per-user state
