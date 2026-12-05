@@ -17,6 +17,9 @@
 //!   [`VALUE_FLAGS`] in every version from this one on. The flags later
 //!   slices of the spec plan are listed already.
 //! - Any other new flag takes no value, or takes it only as `--flag=VALUE`.
+//! - A flag that takes a value is long-form only. A short alias such as
+//!   `-p urgent` would be read by an older copy as an unknown flag with no
+//!   value, followed by the command `urgent`.
 //!
 //! An unknown flag is then read as taking no value, `--flag=VALUE` as one
 //! argument. Only an invocation with no command at all is a usage error.
