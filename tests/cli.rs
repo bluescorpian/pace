@@ -749,6 +749,78 @@ mod sh_shim {
 mod cmd_shim {
     use super::*;
 
+    /// Arguments cmd.exe likes to rewrite.
+    const AWKWARD: [&str; 6] = ["two words", "100%", "%PATH%", "bang!", "say \"hi\"", "(x)"];
+
+    fn json(args: &[&str]) -> String {
+        let quoted: Vec<String> = args
+            .iter()
+            .map(|a| format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\"")))
+            .collect();
+        format!("[{}]", quoted.join(","))
+    }
+
+    fn runs(file: &Path) -> usize {
+        std::fs::read_to_string(file).map_or(0, |s| s.lines().count())
+    }
+
+    #[test]
+    fn awkward_arguments_reach_the_step_exactly_once_with_its_status() {
+        if Command::new("node").arg("--version").output().is_err() {
+            eprintln!("SKIPPED: node not found on PATH (it echoes argv exactly)");
+            return;
+        }
+        let dir = state("cmd-args");
+        let work = scratch("cmd-args-work");
+        let shim = init("cmd", &work.join("pace.cmd"));
+        let echo = work.join("argv.js");
+        std::fs::write(
+            &echo,
+            "require('fs').appendFileSync(process.env.RUNS_FILE, 'x\\n');\n\
+             console.log(JSON.stringify(process.argv.slice(2)));\n\
+             process.exit(3);\n",
+        )
+        .unwrap();
+        let node = which("node");
+        let node = node.to_str().unwrap();
+        let echo = echo.to_str().unwrap();
+        for (name, path) in [
+            ("absent", path_without_pace()),
+            ("present", path_with(&built_pace_dir())),
+        ] {
+            let count = work.join(format!("{name}.runs"));
+            let mut args = vec![node, echo];
+            args.extend(AWKWARD);
+            let out = run(step(&shim, path, &dir, &args).env("RUNS_FILE", &count));
+            assert_eq!(out.status.code(), Some(3), "{name}: {}", text(&out.stderr));
+            assert_eq!(text(&out.stdout).trim_end(), json(&AWKWARD), "{name}");
+            assert_eq!(runs(&count), 1, "{name}: step ran other than once");
+        }
+    }
+
+    #[test]
+    fn a_command_script_step_runs_once_and_returns_its_status() {
+        let dir = state("cmd-target");
+        let work = scratch("cmd-target-work");
+        let shim = init("cmd", &work.join("pace.cmd"));
+        let target = work.join("step.cmd");
+        std::fs::write(
+            &target,
+            "@echo off\r\necho ran>>\"%RUNS_FILE%\"\r\nexit /b 4\r\n",
+        )
+        .unwrap();
+        for (name, path) in [
+            ("absent", path_without_pace()),
+            ("present", path_with(&built_pace_dir())),
+        ] {
+            let count = work.join(format!("{name}.runs"));
+            let out =
+                run(step(&shim, path, &dir, &[target.to_str().unwrap()]).env("RUNS_FILE", &count));
+            assert_eq!(out.status.code(), Some(4), "{name}: {}", text(&out.stderr));
+            assert_eq!(runs(&count), 1, "{name}: step ran other than once");
+        }
+    }
+
     fn shim(name: &str) -> PathBuf {
         init("cmd", &scratch(name).join("pace.cmd"))
     }
