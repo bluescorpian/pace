@@ -136,20 +136,17 @@ fn its_own_flags_never_stop_the_command_only_a_missing_command_does() {
     );
     let stderr = text(&out.stderr);
     assert_only_pace_lines(&stderr);
-    for flag in [
-        "--frobnicate",
-        "--name",
-        "--priority",
-        "--timeout",
-        "--mem",
-        "--colour",
-    ] {
-        assert!(
-            stderr
-                .lines()
-                .any(|l| l.contains("warning") && l.contains(flag)),
-            "no warning for {flag}: {stderr}"
-        );
+    // Unknown, unbuilt and malformed flags warn; working ones do not.
+    let warns = |flag: &str| {
+        stderr
+            .lines()
+            .any(|l| l.contains("warning") && l.contains(flag))
+    };
+    for flag in ["--frobnicate", "--priority", "--mem", "--colour"] {
+        assert!(warns(flag), "no warning for {flag}: {stderr}");
+    }
+    for flag in ["--name", "--timeout"] {
+        assert!(!warns(flag), "warning for working {flag}: {stderr}");
     }
     let out = run(pace(&dir, "8G/16G").args(["--mem=lots", PACE, "--version"]));
     assert!(out.status.success(), "{}", text(&out.stderr));
@@ -922,5 +919,219 @@ mod cmd_shim {
             ));
             assert_eq!(out.status.code(), Some(3), "{bin:?}: {}", text(&out.stderr));
         }
+    }
+}
+
+// Slice 2: measured memory, history, runtime limits. `PACE_PEAK` stands in
+// for every memory measurement, so nothing here uses real memory.
+
+/// A shell command that exits with the code in `$CODE`.
+fn exit_code_script() -> Vec<String> {
+    shell(if cfg!(windows) {
+        "exit [int]$env:CODE"
+    } else {
+        "exit $CODE"
+    })
+}
+
+fn why(dir: &Path, work: &Path, cmd: &[String]) -> String {
+    let out = run(pace(dir, "6G/16G")
+        .current_dir(work)
+        .env("PACE_PRESSURE", "none")
+        .arg("why")
+        .args(cmd));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    text(&out.stdout)
+}
+
+#[test]
+fn a_seen_peak_sets_the_expected_memory_and_why_starts_nothing() {
+    let dir = state("known-peak");
+    let work = scratch("known-peak-work");
+    let cmd = exit_code_script();
+    let out = run(pace(&dir, "6G/16G")
+        .current_dir(&work)
+        .env("PACE_PEAK", "5G")
+        .env("CODE", "0")
+        .args(&cmd));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+
+    let report = why(&dir, &work, &cmd);
+    assert!(report.contains("expected memory: 5.0 GiB"), "{report}");
+    assert!(report.contains("would start now"), "{report}");
+
+    // Beside a running 2G job, 4G of 6G is free: the 5G job would wait.
+    let first = held(&dir, &work, "a", "2G");
+    let report = why(&dir, &work, &cmd);
+    assert!(report.contains("would wait"), "{report}");
+    // And a real run of it queues.
+    let second = pace(&dir, "6G/16G")
+        .current_dir(&work)
+        .env("CODE", "0")
+        .args(&cmd)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for("second job to queue", || jobs(&dir) == 2);
+    release(&work, "a");
+    assert!(finish(first).status.success());
+    let out = finish(second);
+    assert!(
+        text(&out.stderr).contains("queued"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    // `why` starts nothing and records nothing.
+    let before = text(&run(pace(&dir, "6G/16G").arg("history")).stdout);
+    let touched = work.join("why.ran");
+    why(&dir, &work, &shell(&touch("why.ran")));
+    assert!(!touched.exists());
+    assert_eq!(jobs(&dir), 0);
+    assert_eq!(
+        text(&run(pace(&dir, "6G/16G").arg("history")).stdout),
+        before
+    );
+}
+
+#[test]
+fn a_fast_failure_leaves_the_estimate_alone() {
+    let dir = state("fast-failure");
+    let work = scratch("fast-failure-work");
+    let cmd = exit_code_script();
+    for (code, peak) in [("0", "1G"), ("3", "9G")] {
+        run(pace(&dir, "6G/16G")
+            .current_dir(&work)
+            .env("PACE_PEAK", peak)
+            .env("CODE", code)
+            .args(&cmd));
+    }
+    let report = why(&dir, &work, &cmd);
+    assert!(report.contains("expected memory: 1.0 GiB"), "{report}");
+}
+
+#[test]
+fn a_new_worktree_of_a_known_repository_is_not_cold() {
+    let dir = state("worktree");
+    let repo = scratch("worktree-repo");
+    let git = |cwd: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", text(&out.stderr));
+    };
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "x"]);
+    let cmd = exit_code_script();
+    run(pace(&dir, "6G/16G")
+        .current_dir(&repo)
+        .env("PACE_PEAK", "3G")
+        .env("CODE", "0")
+        .args(&cmd));
+    let tree = repo.parent().unwrap().join("worktree-repo-feature");
+    let _ = std::fs::remove_dir_all(&tree);
+    git(&repo, &["worktree", "add", "-q", tree.to_str().unwrap()]);
+    // Found through the repository, not merely by program name.
+    let report = why(&dir, &tree, &cmd);
+    assert!(report.contains("expected memory: 3.0 GiB"), "{report}");
+    assert!(report.contains("another worktree"), "{report}");
+}
+
+#[test]
+fn a_name_is_the_key_history_knows_a_job_by() {
+    let dir = state("named");
+    let work = scratch("named-work");
+    run(pace(&dir, "6G/16G")
+        .current_dir(&work)
+        .env("PACE_PEAK", "3G")
+        .args(["--name", "build", "--", PACE, "--version"]));
+    let named = |args: &[&str]| {
+        let out = run(pace(&dir, "6G/16G")
+            .current_dir(&work)
+            .env("PACE_PRESSURE", "none")
+            .arg("why")
+            .args(args));
+        text(&out.stdout)
+    };
+    let report = named(&["--name", "build", "--", PACE, "status"]);
+    assert!(report.contains("expected memory: 3.0 GiB"), "{report}");
+    let report = named(&["--", PACE, "--version"]);
+    assert!(!report.contains("3.0 GiB"), "{report}");
+}
+
+#[test]
+fn a_job_past_its_limit_is_stopped_and_exits_124() {
+    let dir = state("timeout");
+    let script = if cfg!(windows) {
+        "Start-Sleep 30"
+    } else {
+        "sleep 30"
+    };
+    for via_env in [false, true] {
+        let mut cmd = pace(&dir, "8G/16G");
+        if via_env {
+            cmd.env("PACE_TIMEOUT", "1");
+        } else {
+            cmd.args(["--timeout", "1s"]);
+        }
+        let started = Instant::now();
+        let out = run(cmd.args(shell(script)));
+        assert_eq!(out.status.code(), Some(124), "{}", text(&out.stderr));
+        assert!(started.elapsed() < Duration::from_secs(15));
+    }
+}
+
+#[test]
+fn every_run_is_recorded_and_history_is_bounded_per_command() {
+    let dir = state("history");
+    std::fs::write(
+        dir.join("config.toml"),
+        "poll_interval_ms = 50\nhistory_runs = 2\n",
+    )
+    .unwrap();
+    let work = scratch("history-work");
+    let cmd = exit_code_script();
+    for code in ["0", "4", "5"] {
+        run(pace(&dir, "8G/16G")
+            .current_dir(&work)
+            .env("PACE_PEAK", "1G")
+            .env("CODE", code)
+            .args(&cmd));
+    }
+    run(pace(&dir, "8G/16G").args([PACE, "--version"]));
+    let out = run(pace(&dir, "8G/16G").arg("history"));
+    assert!(out.status.success());
+    let listing = text(&out.stdout);
+    assert_eq!(listing.lines().count(), 4, "{listing}");
+    assert!(listing.contains("--version"), "{listing}");
+    // The oldest run of the bounded command (exit 0) was dropped; each row
+    // shows its exit status and peak.
+    let exits: Vec<&str> = listing
+        .lines()
+        .filter(|r| r.contains("CODE"))
+        .inspect(|r| assert!(r.contains("1.0 GiB"), "{listing}"))
+        .filter_map(|r| r.split_whitespace().nth(2))
+        .collect();
+    assert_eq!(exits, ["4", "5"], "{listing}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.join("history.jsonl"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0, "history readable by others: {mode:o}");
     }
 }

@@ -1,0 +1,160 @@
+//! What history says about a job (decisions 11, 13 and 24): its expected
+//! memory, its runtime limit, and which recorded runs count as the same job.
+
+use std::time::Duration;
+
+use pace::estimate::{LimitFrom, MemFrom, expected_mem, runtime_limit};
+use pace::history::Run;
+use pace::identity::{Identity, Tier, program_key};
+use pace::settings::Settings;
+
+const G: u64 = 1 << 30;
+
+fn id(command: &[&str], name: Option<&str>, cwd: &str, repo: &str, rel: &str) -> Identity {
+    let command: Vec<String> = command.iter().map(|s| s.to_string()).collect();
+    let program = match name {
+        Some(n) => format!("name:{n}"),
+        None => program_key(&command),
+    };
+    Identity {
+        command,
+        name: name.map(String::from),
+        cwd: cwd.into(),
+        repo: Some(repo.into()),
+        rel: Some(rel.into()),
+        program: Some(program),
+    }
+}
+
+fn build() -> Identity {
+    id(&["cargo", "build"], None, "/r/main", "/r/.git", ".")
+}
+
+fn run(id: &Identity, secs: u64, exit: i32, peak: u64) -> Run {
+    Run {
+        ended_ms: 1,
+        id: id.clone(),
+        duration_ms: secs * 1000,
+        priority: None,
+        wait_ms: Some(0),
+        peak_mem: Some(peak),
+        mean_cores: None,
+        peak_cores: None,
+        exit_code: Some(exit),
+        signal: None,
+        timed_out: None,
+        expected_mem: None,
+    }
+}
+
+#[test]
+fn expected_memory_is_the_90th_percentile_of_recent_peaks() {
+    let runs: Vec<Run> = (1..=10).map(|g| run(&build(), 60, 0, g * G)).collect();
+    let est = expected_mem(&runs, &build(), None, &Settings::default());
+    assert_eq!(est.bytes, 9 * G);
+    assert!(matches!(
+        est.from,
+        MemFrom::History {
+            tier: Tier::Dir,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_run_that_fails_within_30s_feeds_no_estimate_but_a_later_failure_does() {
+    let s = Settings::default();
+    let runs = vec![run(&build(), 60, 0, 2 * G), run(&build(), 5, 1, 20 * G)];
+    assert_eq!(expected_mem(&runs, &build(), None, &s).bytes, 2 * G);
+
+    let runs = vec![run(&build(), 60, 0, 2 * G), run(&build(), 45, 1, 20 * G)];
+    assert_eq!(expected_mem(&runs, &build(), None, &s).bytes, 20 * G);
+}
+
+#[test]
+fn never_seen_gets_the_default_and_mem_overrides_history() {
+    let s = Settings::default();
+    let est = expected_mem(&[], &build(), None, &s);
+    assert_eq!((est.bytes, est.from), (s.default_mem.0, MemFrom::Default));
+
+    let runs = vec![run(&build(), 60, 0, 9 * G)];
+    let est = expected_mem(&runs, &build(), Some(G), &s);
+    assert_eq!((est.bytes, est.from), (G, MemFrom::Flag));
+}
+
+#[test]
+fn history_is_found_in_another_worktree_then_by_program_past_launchers() {
+    let s = Settings::default();
+    let other_worktree = id(&["cargo", "build"], None, "/r/feature", "/r/.git", ".");
+    let runs = vec![run(&other_worktree, 60, 0, 3 * G)];
+    let est = expected_mem(&runs, &build(), None, &s);
+    assert_eq!(est.bytes, 3 * G);
+    assert!(matches!(
+        est.from,
+        MemFrom::History {
+            tier: Tier::Repo,
+            ..
+        }
+    ));
+
+    // Same subdirectory name, other repository: not the repo tier.
+    let elsewhere = id(&["cargo", "build"], None, "/x", "/x", ".");
+    assert!(!build().matches(&elsewhere, Tier::Repo));
+
+    let vitest = id(&["vitest", "run"], None, "/a", "/a", ".");
+    for launched in [
+        &["npx", "vitest", "run"][..],
+        &["timeout", "600", "vitest", "run"],
+        &["env", "CI=1", "vitest", "run"],
+        &["pnpm", "exec", "vitest", "run"],
+    ] {
+        let other = id(launched, None, "/b", "/b", ".");
+        assert!(vitest.matches(&other, Tier::Program), "{launched:?}");
+        assert!(!vitest.matches(&other, Tier::Dir), "{launched:?}");
+    }
+    let lint = id(&["vitest", "lint"], None, "/b", "/b", ".");
+    assert!(!vitest.matches(&lint, Tier::Program));
+}
+
+#[test]
+fn a_name_replaces_the_command_line_as_the_key() {
+    let a = id(&["make", "-j8"], Some("build"), "/r", "/r", ".");
+    let b = id(&["make", "-j4", "all"], Some("build"), "/r", "/r", ".");
+    assert!(a.matches(&b, Tier::Dir));
+    let unnamed = id(&["make", "-j8"], None, "/r", "/r", ".");
+    assert!(!a.matches(&unnamed, Tier::Dir));
+    let renamed = id(&["make", "-j8"], Some("other"), "/r", "/r", ".");
+    assert!(!a.matches(&renamed, Tier::Dir));
+    assert!(!a.matches(&renamed, Tier::Program));
+}
+
+#[test]
+fn the_limit_is_several_times_the_longest_success_else_a_generous_ceiling() {
+    let s = Settings::default();
+    let hour = Duration::from_secs(3600);
+    let runs = vec![
+        run(&build(), 1800, 0, G),
+        run(&build(), 3600, 0, G),
+        // Failures do not count as successes.
+        run(&build(), 9000, 1, G),
+    ];
+    let limit = runtime_limit(&runs, &build(), None, &s);
+    assert_eq!(limit.after, Some(hour.mul_f64(s.limit_factor)));
+    assert!(
+        s.limit_factor >= 2.0,
+        "not several times: {}",
+        s.limit_factor
+    );
+    assert!(matches!(limit.from, LimitFrom::History { .. }));
+
+    let never = runtime_limit(&[], &build(), None, &s);
+    assert_eq!(never.from, LimitFrom::Ceiling);
+    assert!(
+        never.after.unwrap() >= hour,
+        "not generous: {:?}",
+        never.after
+    );
+
+    let flag = runtime_limit(&runs, &build(), Some(Duration::from_secs(5)), &s);
+    assert_eq!(flag.after, Some(Duration::from_secs(5)));
+}
