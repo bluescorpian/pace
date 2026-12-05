@@ -933,10 +933,9 @@ fn launch(
         .env_remove(pace::measure::PEAK_ENV)
         .env_remove(pace::run::TIMEOUT_ENV)
         .env_remove(pace::priority::PRIORITY_ENV)
-        // `PACE=0` (decision 29, on main) runs the command directly with no
-        // warning, which the log scan could not catch. Spelled out until
-        // that change, with its constant, reaches this branch.
-        .env_remove("PACE")
+        // `PACE=0` runs the command directly with no warning, which the log
+        // scan could not catch.
+        .env_remove(pace::run::OFF_ENV)
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err);
