@@ -490,7 +490,10 @@ fn job_probe() -> Vec<String> {
 
 fn saw_job(stdout: &str) -> bool {
     if cfg!(windows) {
-        assert!(stdout.contains("PACE_DIR="), "probe did not run: {stdout:?}");
+        assert!(
+            stdout.contains("PACE_DIR="),
+            "probe did not run: {stdout:?}"
+        );
         stdout.contains("PACE_JOB=")
     } else {
         assert!(stdout.contains("job="), "probe did not run: {stdout:?}");
