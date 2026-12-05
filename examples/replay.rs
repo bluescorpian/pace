@@ -11,8 +11,8 @@
 //!     read, edit and agree before it runs. --map rewrites a directory
 //!     prefix, for a history recorded on another machine.
 //!
-//! replay run BATCH --confirm [--pace PATH] [--modes serial,reserve,live]
-//!                  [--config FILE] [--out DIR]
+//! replay run BATCH --confirm --host NAME [--pace PATH]
+//!                  [--modes serial,reserve,live] [--config FILE] [--out DIR]
 //!     Runs the batch in each mode, in order: `serial` runs its commands one
 //!     at a time; `reserve`, `live` and `off` (memory alone) start them all
 //!     at once under pace with that `cpu_rule`, so pace decides what runs
@@ -20,26 +20,48 @@
 //!     its own; the concurrent modes start from the history the serial run
 //!     recorded, so both rules see the same estimates. A command that fails
 //!     in a concurrent mode is run again alone afterwards: if it passes
-//!     then, the failure was false. --config adds settings to every mode's
-//!     config.toml (not `cpu_rule`). Without --confirm it only says what it
+//!     then, the failure was false. Without --confirm it only says what it
 //!     would run.
+//!
+//!     --host must name this machine (its hostname): the run is refused
+//!     anywhere else, so a command meant for the desktop cannot load the
+//!     laptop. --pace defaults to the `pace` built beside this harness, and
+//!     its version must match. --config is a TOML table of settings added
+//!     to every mode's config.toml; it must not set `cpu_rule`.
+//!
+//!     If pace falls back to running a command unqueued in a concurrent
+//!     mode (a `pace: warning: ... running the command unqueued` line), that
+//!     command ran unrestricted, which the replay must not do: the mode's
+//!     jobs are stopped (SIGTERM) and the run ends, with the table so far.
+//!     So does any warning about the config in any mode, since pace would
+//!     then be running on starting values, not the mode's rule. Every
+//!     other `pace: warning:` line is counted in the table.
 //! ```
 //!
-//! Output goes to DIR (default `replay-<unix time>`): `table.md`,
-//! `results.json` with every run, each mode's state directory and each
-//! command's output in `<mode>/logs/`.
+//! Output goes to DIR, by default `pace-replay/replay-<unix time>` in the
+//! user's local data directory (`~/.local/share` on Linux), outside any
+//! repository: the batch, `results.json` and the logs hold command lines,
+//! which can carry secrets (decision 14). On Unix every directory it
+//! creates is private to the user (0700) and every file 0600. DIR holds
+//! `table.md`, `results.json` with every run, each mode's state directory
+//! and each command's output in `<mode>/logs/`.
 //!
 //! On the desktop (`ssh desktop`), once Harry has agreed the batch and the
 //! machine is up, with the batch's repositories checked out and their
 //! dependencies installed so that every command passes alone:
 //!
 //! ```text
-//! cargo build --release --examples
+//! cargo build --release --bins --examples
 //! target/release/examples/replay export --history history.jsonl \
-//!     --map /home/laptop-user=/home/desktop-user --out batch.toml
-//! target/release/examples/replay run batch.toml --confirm --out replay-1
+//!     --map /home/laptop-user=/home/desktop-user \
+//!     --out ~/.local/share/pace-replay/batch.toml
+//! target/release/examples/replay run ~/.local/share/pace-replay/batch.toml \
+//!     --confirm --host desktop
 //! ```
 //!
+//! `--bins` matters: `--examples` alone does not build `pace` itself, and
+//! the harness refuses to run without the `pace` from the same build.
+//! `desktop` is the desktop's hostname (the laptop is `laptop`).
 //! `--history` and `--map` are for a history copied from the laptop; on a
 //! machine with its own history, `export` reads it by default. The run
 //! takes about three times the batch's one-at-a-time length plus re-runs.
@@ -264,7 +286,13 @@ fn export(args: &[String]) -> Result<(), String> {
     );
     match args.value("--out") {
         Some(path) => {
-            fs::write(path, out).map_err(|err| format!("cannot write {path}: {err}"))?;
+            if let Some(dir) = Path::new(path)
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+            {
+                private_dir(dir)?;
+            }
+            write_private(Path::new(path), &out)?;
             eprintln!("replay: wrote {path}");
         }
         None => print!("{out}"),
@@ -285,6 +313,9 @@ struct Outcome {
     ended_secs: f64,
     exit_code: Option<i32>,
     signal: Option<i32>,
+    /// pace's `pace: warning:` lines for this run.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pace_warnings: Vec<String>,
     /// For a failure in a concurrent mode, whether it passed when run again
     /// alone.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -294,6 +325,10 @@ struct Outcome {
 impl Outcome {
     fn passed(&self) -> bool {
         self.exit_code == Some(0)
+    }
+
+    fn ran_unqueued(&self) -> bool {
+        self.pace_warnings.iter().any(|w| is_unqueued(w))
     }
 }
 
@@ -314,6 +349,14 @@ struct Row {
     kernel_oom_kills: Option<u64>,
     /// systemd-oomd kills logged during the mode; None where not readable.
     oomd_kills: Option<u64>,
+    /// pace's `pace: warning:` lines in the mode, re-runs included.
+    pace_warnings: usize,
+    /// Runs pace fell back to running unqueued, re-runs included.
+    ran_unqueued: usize,
+    /// Why the mode was stopped part way; its other figures then cover
+    /// only what ran before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    aborted: Option<String>,
 }
 
 const MODES: [&str; 4] = ["serial", "reserve", "live", "off"];
@@ -344,14 +387,18 @@ fn run(args: &[String]) -> Result<(), String> {
         ));
     }
     let pace = match args.value("--pace") {
-        Some(path) => PathBuf::from(path),
-        None => default_pace(),
-    };
-    let extra_config = match args.value("--config") {
-        Some(path) => {
-            fs::read_to_string(path).map_err(|err| format!("cannot read {path}: {err}"))?
+        // Commands run in their own directories, so a relative path is made
+        // absolute here; a bare name is left for PATH.
+        Some(path) if Path::new(path).components().count() > 1 => {
+            std::path::absolute(path).map_err(|err| format!("cannot resolve {path}: {err}"))?
         }
-        None => String::new(),
+        Some(path) => PathBuf::from(path),
+        None => sibling_pace()?,
+    };
+    check_version(&pace)?;
+    let extra_config = match args.value("--config") {
+        Some(path) => extra_config(path)?,
+        None => toml::Table::new(),
     };
     let expected: f64 = batch.job.iter().filter_map(|j| j.expected_secs).sum();
     eprintln!(
@@ -370,81 +417,78 @@ fn run(args: &[String]) -> Result<(), String> {
     if !args.flag("--confirm") {
         return Err("not run: pass --confirm to run the batch".into());
     }
-    let out = PathBuf::from(
-        args.value("--out")
-            .map(String::from)
-            .unwrap_or_else(|| format!("replay-{}", unix_secs())),
-    );
-    fs::create_dir_all(&out).map_err(|err| format!("cannot create {}: {err}", out.display()))?;
+    check_host(args.value("--host"))?;
+    let out = match args.value("--out") {
+        Some(path) => PathBuf::from(path),
+        None => dirs::data_local_dir()
+            .ok_or("no local data directory to write to; give --out")?
+            .join("pace-replay")
+            .join(format!("replay-{}", unix_secs())),
+    };
+    private_dir(&out)?;
 
     let mut rows = vec![];
     let mut outcomes = vec![];
     let mut seed: Option<PathBuf> = None;
+    let mut aborted = None;
     for mode in &modes {
         let state = out.join(mode).join("state");
         let logs = out.join(mode).join("logs");
         prepare(&state, mode, &extra_config, seed.as_deref())?;
-        fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
+        private_dir(&logs)?;
         eprintln!("replay: mode {mode}: starting");
+        let together = mode != "serial";
         let kills_before = Kills::read();
         let began = Instant::now();
         let began_unix = unix_secs();
-        let mut results = if mode == "serial" {
-            batch
-                .job
-                .iter()
-                .enumerate()
-                .map(|(i, item)| {
-                    let child = launch(&pace, &state, item, &logs.join(format!("{i}.log")))?;
-                    Ok(finish(mode, i, item, child, began))
-                })
-                .collect::<Result<Vec<_>, String>>()?
-        } else {
-            let mut children = vec![];
-            for (i, item) in batch.job.iter().enumerate() {
-                children.push((
-                    i,
-                    launch(&pace, &state, item, &logs.join(format!("{i}.log")))?,
-                ));
-                // So that arrival order is batch order.
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = children
-                    .into_iter()
-                    .map(|(i, child)| {
-                        let item = &batch.job[i];
-                        scope.spawn(move || finish(mode, i, item, child, began))
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("waiting thread"))
-                    .collect()
-            })
+        let jobs: Vec<(usize, &Item, PathBuf)> = batch
+            .job
+            .iter()
+            .enumerate()
+            .map(|(i, item)| (i, item, logs.join(format!("{i}.log"))))
+            .collect();
+        let ctx = ModeRun {
+            pace: &pace,
+            state: &state,
+            mode,
+            together,
         };
+        let (mut results, mut stop) = ctx.run(&jobs, began)?;
         let wall = began.elapsed().as_secs_f64();
         let kills = kills_before.since(began_unix);
-        if mode == "serial" {
+        let mut rerun_warnings = vec![];
+        if !together {
             seed = Some(state.join(pace::history::FILE_NAME));
-        } else {
+        } else if stop.is_none() {
             // Each failure again, alone, in a state directory of its own.
             let rerun_state = out.join(mode).join("rerun-state");
             prepare(&rerun_state, "serial", &extra_config, seed.as_deref())?;
+            let alone = ModeRun {
+                pace: &pace,
+                state: &rerun_state,
+                mode,
+                together: false,
+            };
             for result in results.iter_mut().filter(|r| !r.passed()) {
-                let item = &batch.job[result.index];
                 eprintln!("replay: mode {mode}: re-running job {} alone", result.index);
+                let item = &batch.job[result.index];
                 let log = logs.join(format!("{}.alone.log", result.index));
-                let child = launch(&pace, &rerun_state, item, &log)?;
-                let again = finish(mode, result.index, item, child, Instant::now());
-                result.passed_alone = Some(again.passed());
+                let (again, why) = alone.run(&[(result.index, item, log)], Instant::now())?;
+                if let Some(again) = again.into_iter().next() {
+                    result.passed_alone = Some(again.passed());
+                    rerun_warnings.extend(again.pace_warnings);
+                }
+                if why.is_some() {
+                    stop = why;
+                    break;
+                }
             }
         }
         let row = Row {
             mode: mode.clone(),
             wall_secs: wall,
             failed: results.iter().filter(|r| !r.passed()).count(),
-            false_failures: (mode != "serial").then(|| {
+            false_failures: together.then(|| {
                 results
                     .iter()
                     .filter(|r| r.passed_alone == Some(true))
@@ -454,55 +498,413 @@ fn run(args: &[String]) -> Result<(), String> {
             sigkilled: results.iter().filter(|r| r.signal == Some(9)).count(),
             kernel_oom_kills: kills.0,
             oomd_kills: kills.1,
+            pace_warnings: results.iter().map(|r| r.pace_warnings.len()).sum::<usize>()
+                + rerun_warnings.len(),
+            ran_unqueued: results.iter().filter(|r| r.ran_unqueued()).count()
+                + rerun_warnings.iter().filter(|w| is_unqueued(w)).count(),
+            aborted: stop.clone(),
         };
         eprintln!(
-            "replay: mode {mode}: {} wall clock, {} failed",
+            "replay: mode {mode}: {} wall clock, {} failed, {} pace warnings",
             pace::msg::duration(Duration::from_secs_f64(wall)),
-            row.failed
+            row.failed,
+            row.pace_warnings,
         );
         rows.push(row);
         outcomes.extend(results);
+        if let Some(why) = stop {
+            aborted = Some(format!("mode {mode} stopped: {why}"));
+            break;
+        }
     }
 
     let table = table(&rows);
     print!("{table}");
-    fs::write(out.join("table.md"), &table).map_err(|e| e.to_string())?;
+    write_private(&out.join("table.md"), &table)?;
     let json = serde_json::json!({ "rows": rows, "runs": outcomes });
-    fs::write(
-        out.join("results.json"),
-        serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    write_private(
+        &out.join("results.json"),
+        &serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?,
+    )?;
     eprintln!("replay: results in {}", out.display());
-    Ok(())
+    match aborted {
+        Some(why) => Err(format!("{why}; the run ended there")),
+        None => Ok(()),
+    }
 }
 
-/// The pace binary built beside this example (`target/<profile>/pace`),
-/// else `pace` on PATH.
-fn default_pace() -> PathBuf {
+/// The pace binary built beside this example (`target/<profile>/pace`), by
+/// the same `cargo build`. Nothing else will do: a `pace` on PATH may be
+/// missing or older, and an older one ignores `cpu_rule`, so every mode
+/// would run on the same rules under a label that says otherwise.
+fn sibling_pace() -> Result<PathBuf, String> {
     let name = format!("pace{}", std::env::consts::EXE_SUFFIX);
-    std::env::current_exe()
+    let path = std::env::current_exe()
         .ok()
         .and_then(|exe| Some(exe.parent()?.parent()?.join(&name)))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from(name))
+        .ok_or("cannot find this harness's own path; give --pace")?;
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(format!(
+            "no pace at {}: build it with this harness, `cargo build --release --bins \
+             --examples`, or give --pace",
+            path.display()
+        ))
+    }
+}
+
+/// Refuses a pace whose version differs from this harness's.
+fn check_version(pace: &Path) -> Result<(), String> {
+    let out = Command::new(pace)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run {}: {e}", pace.display()))?;
+    let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let want = format!("pace {}", env!("CARGO_PKG_VERSION"));
+    if got == want {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} says `{got}`, but this harness is {want}: build both from one checkout with \
+             `cargo build --release --bins --examples`",
+            pace.display()
+        ))
+    }
+}
+
+/// Refuses to run anywhere but the machine `--host` names. Load tests run
+/// on the desktop, never on the laptop (docs/design/decisions.md, fourth
+/// round); naming the host makes a run on the wrong one fail instead.
+fn check_host(given: Option<&str>) -> Result<(), String> {
+    let Some(given) = given else {
+        return Err(
+            "--confirm needs --host NAME, this machine's hostname: the replay runs \
+                    on the desktop, never on the laptop"
+                .into(),
+        );
+    };
+    let actual = hostname().ok_or("cannot read this machine's hostname")?;
+    let short = actual.split('.').next().unwrap_or(&actual);
+    if given.eq_ignore_ascii_case(&actual) || given.eq_ignore_ascii_case(short) {
+        Ok(())
+    } else {
+        Err(format!(
+            "refused: this machine is `{actual}`, not `{given}`; the replay runs on the \
+             desktop, never on the laptop"
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: buf is valid for writes of its length.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Some(String::from_utf8_lossy(&buf[..end]).into_owned()).filter(|h| !h.is_empty())
+}
+
+#[cfg(windows)]
+fn hostname() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok().filter(|h| !h.is_empty())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn hostname() -> Option<String> {
+    None
+}
+
+/// The `--config` file: a TOML table of settings for every mode. It may
+/// not set `cpu_rule`, which each mode sets for itself.
+fn extra_config(path: &str) -> Result<toml::Table, String> {
+    let text = fs::read_to_string(path).map_err(|err| format!("cannot read {path}: {err}"))?;
+    let table: toml::Table =
+        toml::from_str(&text).map_err(|err| format!("{path} is not a TOML table: {err}"))?;
+    if table.contains_key("cpu_rule") {
+        return Err(format!(
+            "{path} sets cpu_rule; each mode sets its own, so leave it out"
+        ));
+    }
+    Ok(table)
 }
 
 /// A fresh state directory for `mode`, its config naming the CPU rule, and
-/// its history seeded from `seed`.
-fn prepare(state: &Path, mode: &str, extra: &str, seed: Option<&Path>) -> Result<(), String> {
+/// its history seeded from `seed`. The config is read back the way pace
+/// reads it, and any warning refuses it: pace would otherwise fall back to
+/// starting values and the mode's row would be mislabelled.
+fn prepare(
+    state: &Path,
+    mode: &str,
+    extra: &toml::Table,
+    seed: Option<&Path>,
+) -> Result<(), String> {
     if state.exists() {
         return Err(format!("{} exists; give a fresh --out", state.display()));
     }
-    fs::create_dir_all(state).map_err(|e| format!("{}: {e}", state.display()))?;
+    private_dir(state)?;
     // One at a time, the CPU rule never holds anything back.
     let rule = if mode == "serial" { "reserve" } else { mode };
-    let config = format!("cpu_rule = \"{rule}\"\n{extra}");
-    fs::write(state.join(pace::settings::FILE_NAME), config).map_err(|e| e.to_string())?;
+    let mut config = extra.clone();
+    config.insert("cpu_rule".into(), toml::Value::String(rule.into()));
+    let text = toml::to_string(&config).map_err(|e| format!("cannot write the config: {e}"))?;
+    write_private(&state.join(pace::settings::FILE_NAME), &text)?;
+    let (_, warnings) = pace::settings::Settings::load(state);
+    if !warnings.is_empty() {
+        return Err(format!(
+            "pace rejects the config for mode {mode}: {}",
+            warnings.join("; ")
+        ));
+    }
     if let Some(seed) = seed.filter(|s| s.is_file()) {
         fs::copy(seed, state.join(pace::history::FILE_NAME)).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Creates `path` and its missing parents, private to the user on Unix.
+fn private_dir(path: &Path) -> Result<(), String> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(path)
+        .map_err(|e| format!("cannot create {}: {e}", path.display()))
+}
+
+/// Creates or truncates `path`, readable only by the user on Unix.
+fn private_file(path: &Path) -> Result<fs::File, String> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    // A file that existed keeps its mode through open; make it private too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("cannot restrict {}: {e}", path.display()))?;
+    }
+    Ok(file)
+}
+
+fn write_private(path: &Path, contents: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    private_file(path)?
+        .write_all(contents.as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// pace's warning that it ran a command unqueued (src/run.rs, `run` and
+/// `wait_and_run`): it then runs with no admission at all.
+fn is_unqueued(warning: &str) -> bool {
+    warning.contains("running the command unqueued")
+}
+
+/// How often running jobs are checked for an exit and their logs read.
+const POLL: Duration = Duration::from_millis(200);
+
+/// Runs jobs of one mode under pace in `state`.
+struct ModeRun<'a> {
+    pace: &'a Path,
+    state: &'a Path,
+    mode: &'a str,
+    /// Launch every job at once (a concurrent mode); else one at a time.
+    together: bool,
+}
+
+impl ModeRun<'_> {
+    /// Runs `jobs` (index, item, log) and returns their outcomes, in index
+    /// order, and why the mode was stopped, if it was: a warning about the
+    /// config, or (when `together`) a run pace fell back to running
+    /// unqueued. On either, the jobs still running are stopped and no more
+    /// are launched.
+    fn run(
+        &self,
+        jobs: &[(usize, &Item, PathBuf)],
+        began: Instant,
+    ) -> Result<(Vec<Outcome>, Option<String>), String> {
+        let config = self.state.join(pace::settings::FILE_NAME);
+        let mut pool = Pool {
+            running: vec![],
+            done: vec![],
+            stop: None,
+        };
+        for (index, item, log) in jobs {
+            if pool.stop.is_some() {
+                break;
+            }
+            let child = launch(self.pace, self.state, item, log)?;
+            pool.running.push(Running {
+                index: *index,
+                item,
+                child,
+                launched: Instant::now(),
+                log: LogScan::new(log),
+            });
+            if self.together {
+                // So that arrival order is batch order.
+                std::thread::sleep(Duration::from_millis(100));
+                pool.poll(self, &config, began);
+            } else {
+                pool.wait_all(self, &config, began);
+            }
+        }
+        pool.wait_all(self, &config, began);
+        pool.done.sort_by_key(|o| o.index);
+        Ok((pool.done, pool.stop))
+    }
+}
+
+struct Running<'a> {
+    index: usize,
+    item: &'a Item,
+    child: std::process::Child,
+    launched: Instant,
+    log: LogScan,
+}
+
+struct Pool<'a> {
+    running: Vec<Running<'a>>,
+    done: Vec<Outcome>,
+    stop: Option<String>,
+}
+
+impl Pool<'_> {
+    fn wait_all(&mut self, run: &ModeRun, config: &Path, began: Instant) {
+        while !self.running.is_empty() {
+            std::thread::sleep(POLL);
+            self.poll(run, config, began);
+        }
+    }
+
+    /// Reads new log output, collects the jobs that have ended, and stops
+    /// the rest on the first warning that invalidates the mode.
+    fn poll(&mut self, run: &ModeRun, config: &Path, began: Instant) {
+        let config = config.display().to_string();
+        let mut i = 0;
+        while i < self.running.len() {
+            let job = &mut self.running[i];
+            let status = job.child.try_wait();
+            let ended = !matches!(status, Ok(None));
+            job.log.read(ended);
+            if self.stop.is_none() {
+                self.stop = job.log.warnings.iter().find_map(|w| {
+                    if w.contains(&config) {
+                        Some(format!("pace warned about the mode's config: {w}"))
+                    } else if run.together && is_unqueued(w) {
+                        Some(format!("job {} ran unqueued, unrestricted: {w}", job.index))
+                    } else {
+                        None
+                    }
+                });
+                if self.stop.is_some() {
+                    for other in &mut self.running {
+                        terminate(&mut other.child);
+                    }
+                }
+            }
+            if !ended {
+                i += 1;
+                continue;
+            }
+            let job = self.running.swap_remove(i);
+            let (exit_code, signal) = match &status {
+                Ok(Some(status)) => (status.code(), signal_of(status)),
+                _ => (None, None),
+            };
+            self.done.push(Outcome {
+                mode: run.mode.to_string(),
+                index: job.index,
+                cwd: job.item.cwd.clone(),
+                command: job.item.command.clone(),
+                started_secs: job.launched.duration_since(began).as_secs_f64(),
+                ended_secs: began.elapsed().as_secs_f64(),
+                exit_code,
+                signal,
+                pace_warnings: job.log.warnings,
+                passed_alone: None,
+            });
+        }
+    }
+}
+
+/// Reads a job's log as it grows, keeping pace's `pace: warning:` lines.
+/// The log holds the command's output too; a command does not write lines
+/// that begin `pace: warning:` unless it runs pace itself.
+struct LogScan {
+    path: PathBuf,
+    offset: u64,
+    partial: Vec<u8>,
+    warnings: Vec<String>,
+}
+
+impl LogScan {
+    fn new(path: &Path) -> LogScan {
+        LogScan {
+            path: path.to_path_buf(),
+            offset: 0,
+            partial: vec![],
+            warnings: vec![],
+        }
+    }
+
+    /// Reads what was added since the last read; `last` also takes an
+    /// unfinished final line.
+    fn read(&mut self, last: bool) {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let Ok(mut file) = fs::File::open(&self.path) else {
+            return;
+        };
+        let mut added = vec![];
+        if file.seek(SeekFrom::Start(self.offset)).is_err() || file.read_to_end(&mut added).is_err()
+        {
+            return;
+        }
+        self.offset += added.len() as u64;
+        self.partial.extend_from_slice(&added);
+        let complete = match self.partial.iter().rposition(|&b| b == b'\n') {
+            _ if last => self.partial.len(),
+            Some(end) => end + 1,
+            None => return,
+        };
+        let lines: Vec<u8> = self.partial.drain(..complete).collect();
+        for line in String::from_utf8_lossy(&lines).lines() {
+            if line.starts_with("pace: warning:") {
+                self.warnings.push(line.to_string());
+            }
+        }
+    }
+}
+
+/// Asks a launched pace to stop. Each is launched leading its own process
+/// group, and the group is signalled: a queued pace forwards SIGTERM to its
+/// job, and one that fell back to running unqueued has exec'd the command,
+/// which then gets it with its children.
+#[cfg(unix)]
+fn terminate(child: &mut std::process::Child) {
+    if let Ok(pid) = i32::try_from(child.id()) {
+        // SAFETY: kill has no memory-safety preconditions.
+        unsafe { libc::kill(-pid, libc::SIGTERM) };
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate(child: &mut std::process::Child) {
+    let _ = child.kill();
 }
 
 /// Starts `item` under pace in `state`, its output to `log`.
@@ -511,8 +913,8 @@ fn launch(
     state: &Path,
     item: &Item,
     log: &Path,
-) -> Result<(std::process::Child, Instant), String> {
-    let out = fs::File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
+) -> Result<std::process::Child, String> {
+    let out = private_file(log)?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(pace);
     if let Some(name) = &item.name {
@@ -531,39 +933,21 @@ fn launch(
         .env_remove(pace::measure::PEAK_ENV)
         .env_remove(pace::run::TIMEOUT_ENV)
         .env_remove(pace::priority::PRIORITY_ENV)
+        // `PACE=0` (decision 29, on main) runs the command directly with no
+        // warning, which the log scan could not catch. Spelled out until
+        // that change, with its constant, reaches this branch.
+        .env_remove("PACE")
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err);
-    cmd.spawn()
-        .map(|child| (child, Instant::now()))
-        .map_err(|e| format!("cannot run {}: {e}", pace.display()))
-}
-
-fn finish(
-    mode: &str,
-    index: usize,
-    item: &Item,
-    (mut child, launched): (std::process::Child, Instant),
-    began: Instant,
-) -> Outcome {
-    let started_secs = launched.duration_since(began).as_secs_f64();
-    let status = child.wait();
-    let ended_secs = began.elapsed().as_secs_f64();
-    let (exit_code, signal) = match &status {
-        Ok(status) => (status.code(), signal_of(status)),
-        Err(_) => (None, None),
-    };
-    Outcome {
-        mode: mode.to_string(),
-        index,
-        cwd: item.cwd.clone(),
-        command: item.command.clone(),
-        started_secs,
-        ended_secs,
-        exit_code,
-        signal,
-        passed_alone: None,
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Its own group, for `terminate`.
+        cmd.process_group(0);
     }
+    cmd.spawn()
+        .map_err(|e| format!("cannot run {}: {e}", pace.display()))
 }
 
 #[cfg(unix)]
@@ -643,13 +1027,19 @@ fn table(rows: &[Row]) -> String {
     let count = |n: Option<u64>| n.map_or("?".to_string(), |n| n.to_string());
     let mut out = String::from(
         "| mode | wall clock | vs one at a time | failed | false failures | stopped at limit \
-         | SIGKILLed | kernel OOM kills | oomd kills |\n|---|---|---|---|---|---|---|---|---|\n",
+         | SIGKILLed | kernel OOM kills | oomd kills | pace warnings | ran unqueued |\n\
+         |---|---|---|---|---|---|---|---|---|---|---|\n",
     );
     for r in rows {
         writeln!(
             out,
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {}{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             r.mode,
+            if r.aborted.is_some() {
+                " (stopped)"
+            } else {
+                ""
+            },
             pace::msg::duration(Duration::from_secs_f64(r.wall_secs)),
             serial.map_or("?".into(), |s| format!("{:.0}%", 100.0 * r.wall_secs / s)),
             r.failed,
@@ -658,8 +1048,15 @@ fn table(rows: &[Row]) -> String {
             r.sigkilled,
             count(r.kernel_oom_kills),
             count(r.oomd_kills),
+            r.pace_warnings,
+            r.ran_unqueued,
         )
         .ok();
+    }
+    for r in rows {
+        if let Some(why) = &r.aborted {
+            writeln!(out, "\n{} was stopped: {why}", r.mode).ok();
+        }
     }
     out
 }
