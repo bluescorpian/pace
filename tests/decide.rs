@@ -377,6 +377,9 @@ fn under_reserve_a_job_books_its_typical_cores_rounded_up_and_waits_unless_they_
     ));
     // A booking never exceeds the core count.
     assert_eq!(booking(Some(30.0), 12), 12);
+    // Nor falls below one core while the core count is known.
+    assert_eq!(booking(Some(0.0), 12), 1);
+    assert_eq!(booking(Some(0.0), 0), 0);
 }
 
 #[test]

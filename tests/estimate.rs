@@ -114,7 +114,19 @@ fn history_is_found_in_another_worktree_then_by_program_past_launchers() {
         let other = id(launched, None, "/b", "/b", ".");
         assert!(vitest.matches(&other, Tier::Program), "{launched:?}");
         assert!(!vitest.matches(&other, Tier::Dir), "{launched:?}");
+        // In the same directory or repository a launcher does not split the
+        // tier-1 and tier-2 key (decision 13).
+        let here = id(launched, None, "/a", "/a", ".");
+        assert!(vitest.matches(&here, Tier::Dir), "{launched:?}");
+        assert!(here.matches(&vitest, Tier::Repo), "{launched:?}");
     }
+    let t120 = id(&["timeout", "120", "pnpm", "test"], None, "/a", "/a", ".");
+    let t300 = id(&["timeout", "300", "pnpm", "test"], None, "/a", "/a", ".");
+    assert!(t120.matches(&t300, Tier::Dir));
+    let bare = id(&["pnpm", "test"], None, "/a", "/a", ".");
+    assert!(bare.matches(&t120, Tier::Dir));
+    let lint_here = id(&["timeout", "120", "pnpm", "lint"], None, "/a", "/a", ".");
+    assert!(!bare.matches(&lint_here, Tier::Dir));
     let lint = id(&["vitest", "lint"], None, "/b", "/b", ".");
     assert!(!vitest.matches(&lint, Tier::Program));
 }

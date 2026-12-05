@@ -1293,10 +1293,11 @@ fn the_class_comes_from_the_flag_then_the_environment_then_a_config_pattern() {
     let work = scratch("class-source-work");
     std::fs::write(
         dir.join("config.toml"),
-        "poll_interval_ms = 50\n[[priority]]\npattern = \"*nightly*\"\nclass = \"bulk\"\n",
+        "poll_interval_ms = 50\n[[priority]]\npattern = \"*nightly*\"\nclass = \"bulk\"\n\
+         [[priority]]\npattern = \"cargo build*\"\nclass = \"bulk\"\n",
     )
     .unwrap();
-    let report = |env: Option<&str>, flag: Option<&str>, name: &str| {
+    let report_line = |env: Option<&str>, flag: Option<&str>, line: &[&str]| {
         let mut cmd = pace(&dir, "6G/16G");
         cmd.current_dir(&work).env("PACE_PRESSURE", "none");
         match env {
@@ -1307,7 +1308,7 @@ fn the_class_comes_from_the_flag_then_the_environment_then_a_config_pattern() {
         if let Some(f) = flag {
             cmd.args(["--priority", f]);
         }
-        cmd.args(["--name", name, PACE, "--version"]);
+        cmd.args(line);
         let out = run(&mut cmd);
         assert!(out.status.success(), "{}", text(&out.stderr));
         let report = text(&out.stdout);
@@ -1317,11 +1318,17 @@ fn the_class_comes_from_the_flag_then_the_environment_then_a_config_pattern() {
             .unwrap_or_else(|| panic!("no priority line: {report}"))
             .to_owned()
     };
+    let report = |env: Option<&str>, flag: Option<&str>, name: &str| {
+        report_line(env, flag, &["--name", name, PACE, "--version"])
+    };
     let class = |line: String| line.split([' ', ',']).nth(1).unwrap().to_owned();
     assert_eq!(class(report(None, None, "build")), "normal");
     assert_eq!(class(report(None, None, "nightly-e2e")), "bulk");
     assert_eq!(class(report(Some("urgent"), None, "nightly-e2e")), "urgent");
     assert_eq!(class(report(Some("urgent"), Some("bulk"), "build")), "bulk");
+    // A pattern matches the line with its launchers skipped.
+    let wrapped = report_line(None, None, &["timeout", "60", "cargo", "build"]);
+    assert_eq!(class(wrapped), "bulk");
 }
 
 #[test]
