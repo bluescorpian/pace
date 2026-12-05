@@ -2,13 +2,21 @@
 //!
 //! The design is in `docs/design/spec.md`. The start decision is
 //! [`decide::decide`], a pure function of the live records and a capacity
-//! reading; everything else gathers its inputs and acts on its answer.
+//! reading, followed by [`guard::check`]; what a job is expected to need and
+//! how long it may run come from [`estimate`], pure functions of its recorded
+//! runs. Everything else gathers their inputs and acts on their answers.
 
 pub mod capacity;
 pub mod child;
 pub mod cli;
 pub mod decide;
+pub mod duration;
+pub mod estimate;
+pub mod guard;
+pub mod history;
+pub mod identity;
 pub mod init;
+pub mod measure;
 pub mod msg;
 pub mod paths;
 pub mod record;
@@ -18,3 +26,4 @@ pub mod size;
 pub mod status;
 pub mod store;
 pub mod sys;
+pub mod why;

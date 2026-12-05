@@ -83,7 +83,9 @@ pub fn resolve(program: &OsStr) -> OsString {
     program.to_owned()
 }
 
-pub struct JobState;
+pub struct JobState {
+    own_group: bool,
+}
 
 pub fn spawn(mut cmd: Command) -> io::Result<(Child, JobState)> {
     let own_group = !in_terminal_foreground();
@@ -95,7 +97,75 @@ pub fn spawn(mut cmd: Command) -> io::Result<(Child, JobState)> {
     TARGET.store(if own_group { -pid } else { pid }, Ordering::SeqCst);
     // A signal that arrived between the caller's last check and now.
     forward_pending();
-    Ok((child, JobState))
+    Ok((child, JobState { own_group }))
+}
+
+#[derive(Clone, Copy)]
+pub struct Monitor {
+    pid: u32,
+    own_group: bool,
+}
+
+pub fn monitor(child: &Child, state: &JobState) -> Monitor {
+    Monitor {
+        pid: child.id(),
+        own_group: state.own_group,
+    }
+}
+
+impl Monitor {
+    pub fn sample(&self) -> io::Result<crate::sys::TreeUsage> {
+        crate::sys::tree(self.pid)
+    }
+
+    /// The child's group gets the signal when it leads one. Otherwise it
+    /// shares the wrapper's group, and each process of the tree as read now
+    /// gets it, the root last: a process other than the root can
+    /// exit and its pid be reused between the read and the signal, a window
+    /// of microseconds that the shared-group case accepts.
+    pub fn stop(&self, force: bool) {
+        let signal = if force { libc::SIGKILL } else { SIGTERM };
+        let Ok(pid) = i32::try_from(self.pid) else {
+            return;
+        };
+        if self.own_group {
+            send(-pid, signal);
+            return;
+        }
+        let pids = crate::sys::tree(self.pid)
+            .map(|t| t.pids)
+            .unwrap_or_default();
+        for other in pids.iter().filter(|&&p| p != self.pid) {
+            if let Ok(other) = i32::try_from(*other) {
+                // SAFETY: kill has no memory-safety preconditions.
+                unsafe { libc::kill(other, signal) };
+            }
+        }
+        // SAFETY: as above; the root is unreaped, so its pid is its own.
+        unsafe { libc::kill(pid, signal) };
+    }
+}
+
+/// The run's totals from getrusage(2) RUSAGE_CHILDREN: the wrapper's only
+/// child is the job's root. `ru_maxrss` is in KiB on Linux and in bytes on
+/// macOS.
+pub fn totals(_state: &JobState) -> crate::child::Totals {
+    // SAFETY: an all-zero rusage is valid (integers and timevals).
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `usage` is a valid rusage to fill.
+    if unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, &mut usage) } != 0 {
+        return crate::child::Totals::default();
+    }
+    let time = |tv: libc::timeval| {
+        std::time::Duration::from_secs(u64::try_from(tv.tv_sec).unwrap_or(0))
+            + std::time::Duration::from_micros(u64::try_from(tv.tv_usec).unwrap_or(0))
+    };
+    let maxrss = u64::try_from(usage.ru_maxrss).unwrap_or(0);
+    let unit = if cfg!(target_os = "macos") { 1 } else { 1024 };
+    crate::child::Totals {
+        cpu: Some(time(usage.ru_utime) + time(usage.ru_stime)),
+        peak_mem: Some(maxrss * unit),
+    }
 }
 
 /// Waits until the child has exited, without reaping it, then stops passing
@@ -129,6 +199,10 @@ fn in_terminal_foreground() -> bool {
 /// it and its caller. Returns only on failure.
 pub fn run_direct(mut cmd: Command) -> io::Result<ExitStatus> {
     Err(cmd.exec())
+}
+
+pub fn signal_of(status: &ExitStatus) -> Option<i32> {
+    status.signal()
 }
 
 pub fn exit_like(status: ExitStatus) -> ! {

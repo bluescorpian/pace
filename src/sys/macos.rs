@@ -4,8 +4,9 @@ use std::ffi::CStr;
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::sync::OnceLock;
+use std::time::Duration;
 
-use super::{MAX_DEPTH, Probe};
+use super::{MAX_DEPTH, Probe, TreeUsage};
 use crate::capacity::Capacity;
 use crate::record::ProcId;
 
@@ -92,6 +93,11 @@ fn start_of(info: &libc::proc_bsdinfo) -> u64 {
     info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
 }
 
+/// No pressure reading on this OS (see `sys::pressure`).
+pub fn pressure() -> Option<f64> {
+    None
+}
+
 pub fn process(pid: u32) -> Probe {
     match bsdinfo(pid) {
         Ok(info) if info.pbi_status == libc::SZOMB => Probe::Gone,
@@ -118,4 +124,103 @@ pub fn ancestors() -> Vec<ProcId> {
         current = parent;
     }
     found
+}
+
+/// Every pid, from `proc_listallpids`, which returns a count of pids (not
+/// bytes, unlike `proc_listpids`) and 0 on failure (XNU libproc.c).
+fn all_pids() -> io::Result<Vec<libc::c_int>> {
+    let mut capacity = 1024usize;
+    loop {
+        let mut pids: Vec<libc::c_int> = vec![0; capacity];
+        let bytes =
+            libc::c_int::try_from(capacity * size_of::<libc::c_int>()).map_err(io::Error::other)?;
+        // SAFETY: `pids` holds `bytes` bytes of c_int slots.
+        let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+        if count <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let count = usize::try_from(count).unwrap_or(0);
+        // A full buffer may have been cut short: try again, larger.
+        if count < capacity {
+            pids.truncate(count);
+            return Ok(pids);
+        }
+        capacity *= 2;
+    }
+}
+
+/// Mach absolute time units per nanosecond, as numerator and denominator:
+/// `ri_user_time` and `ri_system_time` are in those units (XNU
+/// `fill_task_rusage` copies them from `rm_time_mach`).
+#[allow(deprecated)] // libc points at the `mach2` crate; the call is the same.
+fn timebase() -> (u64, u64) {
+    static TIMEBASE: OnceLock<(u64, u64)> = OnceLock::new();
+    *TIMEBASE.get_or_init(|| {
+        // SAFETY: an all-zero mach_timebase_info is valid (two integers).
+        let mut info: libc::mach_timebase_info = unsafe { zeroed() };
+        // SAFETY: `info` is a valid mach_timebase_info to fill.
+        let rc = unsafe { libc::mach_timebase_info(&mut info) };
+        if rc == 0 && info.denom != 0 {
+            (u64::from(info.numer), u64::from(info.denom))
+        } else {
+            (1, 1)
+        }
+    })
+}
+
+/// `proc_pid_rusage` with flavor RUSAGE_INFO_V4, the first to carry
+/// `ri_lifetime_max_phys_footprint` (XNU bsd/sys/resource.h).
+fn rusage(pid: u32) -> io::Result<libc::rusage_info_v4> {
+    let pid = libc::c_int::try_from(pid).map_err(io::Error::other)?;
+    // SAFETY: an all-zero rusage_info_v4 is valid (integers only).
+    let mut info: libc::rusage_info_v4 = unsafe { zeroed() };
+    // SAFETY: `info` is the structure RUSAGE_INFO_V4 fills; the function
+    // takes it through a `rusage_info_t *` (a `void **`) by convention.
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            pid,
+            libc::RUSAGE_INFO_V4,
+            (&raw mut info).cast::<libc::rusage_info_t>(),
+        )
+    };
+    if rc == 0 {
+        Ok(info)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+pub fn tree(root: u32) -> io::Result<TreeUsage> {
+    let mut procs = vec![];
+    for pid in all_pids()? {
+        let Ok(pid) = u32::try_from(pid) else {
+            continue;
+        };
+        if let Ok(info) = bsdinfo(pid) {
+            procs.push((pid, info.pbi_ppid, info.pbi_pgid));
+        }
+    }
+    if !procs.iter().any(|&(pid, _, _)| pid == root) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the root has exited",
+        ));
+    }
+    let (numer, denom) = timebase();
+    let mut usage = TreeUsage::default();
+    let mut mach_time: u128 = 0;
+    for pid in super::members(root, &procs) {
+        if let Ok(info) = rusage(pid) {
+            usage.mem += info.ri_phys_footprint;
+            usage.top_peak = usage.top_peak.max(info.ri_lifetime_max_phys_footprint);
+            mach_time += u128::from(info.ri_user_time)
+                + u128::from(info.ri_system_time)
+                + u128::from(info.ri_child_user_time)
+                + u128::from(info.ri_child_system_time);
+        }
+        usage.pids.push(pid);
+    }
+    let nanos = mach_time * u128::from(numer) / u128::from(denom);
+    usage.cpu = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
+    Ok(usage)
 }

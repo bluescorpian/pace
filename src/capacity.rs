@@ -24,6 +24,20 @@ pub fn read() -> Result<Capacity, String> {
     }
 }
 
+/// Environment variable that replaces the memory pressure reading, for
+/// tests: a percentage (`25`), or `none` for no reading.
+pub const PRESSURE_ENV: &str = "PACE_PRESSURE";
+
+/// Memory pressure in percent (see the `pressure_pct` setting), from
+/// `PACE_PRESSURE` when set, otherwise from the OS. None where the OS gives
+/// no reading or it cannot be read: the pressure guard then does not act.
+pub fn pressure() -> Option<f64> {
+    match std::env::var(PRESSURE_ENV) {
+        Ok(text) if !text.trim().is_empty() => text.trim().parse().ok(),
+        _ => sys::pressure(),
+    }
+}
+
 fn parse(text: &str) -> Result<Capacity, String> {
     let bad = |err: String| format!("{ENV}: {err}");
     match text.split_once('/') {

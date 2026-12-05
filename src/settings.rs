@@ -23,7 +23,7 @@ pub const FILE_NAME: &str = "config.toml";
 #[serde(default)]
 pub struct Settings {
     /// Memory a job is expected to need when nothing better is known: no
-    /// `--mem`, and (until measured memory lands) no history. Starting value
+    /// `--mem` and no usable history (decision 11). Starting value
     /// 4 GiB, deliberately on the high side: single type-check and test
     /// processes of 2.6 to 3.7 GB were what the kernel killed on Harry's
     /// machines, and vitest suites with their database peak at 3.5 to 4.5 GB
@@ -61,6 +61,86 @@ pub struct Settings {
     /// until the pid is freed, perhaps until reboot. Starting value 60:
     /// dozens of peer checks, enough to ride out a transient failure.
     pub unknown_root_grace_secs: u64,
+
+    /// How many recent runs history keeps per command (decision 14), and so
+    /// how many the estimates draw on. Starting value 20: enough for the 90th
+    /// percentile to mean something, few enough that an estimate follows a
+    /// command whose memory has changed within a few days of work.
+    pub history_runs: usize,
+
+    /// How many runs history keeps in all, across every command; the oldest
+    /// go first. History is read whenever a job joins the queue, so this
+    /// bounds that read. Starting value 5000: about two megabytes.
+    pub history_total_runs: usize,
+
+    /// The percentile of recent peaks a job is expected to need (decision
+    /// 11), from 1 to 100. Starting value 90: covers a command whose memory
+    /// varies from run to run without letting one outlier hold it back.
+    pub mem_percentile: u32,
+
+    /// A run that fails within this many seconds teaches nothing about the
+    /// command (decision 14): it is recorded but feeds no estimate, since a
+    /// fast failure (a typo, a missing dependency) never reached the work
+    /// whose memory and length are being learned. Starting value 30.
+    pub fast_failure_secs: u64,
+
+    /// How often a running job's process tree is measured, in milliseconds
+    /// (decision 15). Each sample reads every process's entry once. Starting
+    /// value 1000: a spike shorter than this can be missed, but the largest
+    /// single process's own peak, which the OS keeps, is counted as well.
+    pub sample_interval_ms: u64,
+
+    /// Memory pressure, as the share of the last ten seconds in which some
+    /// task stalled waiting for memory (Linux PSI `some avg10`, in percent),
+    /// at or above which starts are blocked, but only while available memory
+    /// is also under `pressure_floor_pct` (decision 12). Starting value 10:
+    /// on Harry's laptop pressure above 10 % covered about three hours in
+    /// three weeks, and every kill and freeze went through it
+    /// (docs/design/research/system-metrics.md). No reading on macOS and
+    /// Windows, so this guard does not act there.
+    pub pressure_pct: f64,
+
+    /// Available memory, in percent of physical memory, below which memory
+    /// pressure blocks starts (decision 12). Pressure alone can come from a
+    /// burst that reclaim will settle; with this much memory still available
+    /// a job that fits its reservation is let through. Starting value 15.
+    pub pressure_floor_pct: f64,
+
+    /// Seconds between starts of jobs never seen before (decision 12). Their
+    /// memory is a guess and a new job's measured memory takes a while to
+    /// grow, so several starting at once could all fit on paper and then
+    /// overrun together. Starting value 15.
+    pub cold_spacing_secs: u64,
+
+    /// How long a guard may hold a job that has nothing else running, in
+    /// seconds, before it starts anyway with a warning (decision 12a), so
+    /// that pressure from outside the queue cannot stop work for good.
+    /// Starting value 300.
+    pub lone_hold_secs: u64,
+
+    /// A job is stopped once it has run this many times longer than its
+    /// command's longest recorded success (decision 24). Starting value 5:
+    /// a command's length varies with the machine's load and with what
+    /// changed, and stopping a run that would have passed costs a whole
+    /// rerun.
+    pub limit_factor: f64,
+
+    /// The shortest runtime limit history can set, in seconds, so that a
+    /// command that usually takes seconds is not stopped by a slow run on a
+    /// loaded machine. Starting value 600.
+    pub limit_floor_secs: u64,
+
+    /// The runtime limit, in seconds, of a command with no recorded success
+    /// in this repository (decision 24): generous, since nothing is known
+    /// about it. Starting value 10800 (three hours); `--timeout` sets a
+    /// longer one.
+    pub limit_ceiling_secs: u64,
+
+    /// When a job is stopped for passing its runtime limit, how long its
+    /// processes have between the polite signal and the kill, in seconds.
+    /// Windows has no polite signal for a process tree, so it kills at once.
+    /// Starting value 10.
+    pub stop_grace_secs: u64,
 }
 
 impl Default for Settings {
@@ -72,6 +152,19 @@ impl Default for Settings {
             notice_interval_secs: 60,
             lock_timeout_secs: 10,
             unknown_root_grace_secs: 60,
+            history_runs: 20,
+            history_total_runs: 5000,
+            mem_percentile: 90,
+            fast_failure_secs: 30,
+            sample_interval_ms: 1000,
+            pressure_pct: 10.0,
+            pressure_floor_pct: 15.0,
+            cold_spacing_secs: 15,
+            lone_hold_secs: 300,
+            limit_factor: 5.0,
+            limit_floor_secs: 600,
+            limit_ceiling_secs: 3 * 3600,
+            stop_grace_secs: 10,
         }
     }
 }
@@ -95,6 +188,14 @@ impl Settings {
 
     pub fn unknown_root_grace(&self) -> Duration {
         Duration::from_secs(self.unknown_root_grace_secs)
+    }
+
+    pub fn sample_interval(&self) -> Duration {
+        Duration::from_millis(self.sample_interval_ms.max(10))
+    }
+
+    pub fn stop_grace(&self) -> Duration {
+        Duration::from_secs(self.stop_grace_secs)
     }
 
     /// Reads the settings file in `dir`. A missing file gives the starting

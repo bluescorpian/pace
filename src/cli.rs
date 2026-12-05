@@ -27,13 +27,17 @@
 use std::ffi::OsString;
 use std::process::ExitCode;
 
+use std::time::Duration;
+
 use crate::run::{self, RunOpts};
-use crate::{init, msg, size, status};
+use crate::{duration, history, init, msg, size, status, why};
 
 const USAGE: &str = "\
-Usage: pace [--mem SIZE] [--] COMMAND [ARGS...]
+Usage: pace [OPTIONS] [--] COMMAND [ARGS...]
        pace status
        pace init [--force] sh|cmd|node [PATH]
+       pace why [OPTIONS] [--] COMMAND [ARGS...]
+       pace history
 
 Runs COMMAND once the machine has memory for it, queueing it behind other
 heavy commands until then. The command's exit status, stdin, stdout and
@@ -41,7 +45,11 @@ stderr pass through untouched; pace writes only `pace:` lines on stderr.
 
 Options:
   --mem SIZE     memory the command needs, e.g. 6G or 512M
-                 (default: the default_mem setting, 4G)
+                 (default: learned from its recorded runs, else 4G)
+  --name NAME    the name history knows the command by, in place of its
+                 command line
+  --timeout DUR  stop the command after DUR, e.g. 90s, 15m or 2h, exiting
+                 124; 0 for no limit (default: from its recorded runs)
   -h, --help     show this help
   -V, --version  show the version
 
@@ -51,15 +59,18 @@ with a warning; the command still runs.
 Commands:
   status         list running and waiting jobs
   init           write a repo shim for heavy steps (`pace init --help`)
+  why            say what COMMAND would wait on now, starting nothing
+  history        list recorded runs
 
 Environment:
   PACE_DIR       state directory (default: the OS's per-user state directory)
   PACE_CAPACITY  replace the memory reading: AVAILABLE/TOTAL, e.g. 6G/16G
+  PACE_TIMEOUT   the default for --timeout
 ";
 
 /// Subcommands of later versions. They already take precedence over a
 /// command of the same name, so that adding them changes nothing.
-const RESERVED: [&str; 3] = ["why", "history", "bump"];
+const RESERVED: [&str; 1] = ["bump"];
 
 /// Flags that take a separate value: `--mem` and those later slices add
 /// (`--name`, decision 13; `--priority`, decision 19; `--timeout`, decision
@@ -72,6 +83,8 @@ enum Invocation {
     Run(RunOpts),
     Status,
     Init(Result<init::Opts, String>),
+    Why(RunOpts),
+    History,
     Help,
     Version,
 }
@@ -85,14 +98,10 @@ pub fn main() -> ExitCode {
     }
     match parsed {
         Ok(Invocation::Run(opts)) => run::run(opts),
-        Ok(Invocation::Status) => match status::status() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                msg::say(format_args!("status: {err}"));
-                ExitCode::FAILURE
-            }
-        },
+        Ok(Invocation::Status) => report("status", status::status()),
         Ok(Invocation::Init(opts)) => init::init(opts),
+        Ok(Invocation::Why(opts)) => report("why", why::why(&opts)),
+        Ok(Invocation::History) => report("history", history::print()),
         Ok(Invocation::Help) => {
             print!("{USAGE}");
             ExitCode::SUCCESS
@@ -110,47 +119,88 @@ pub fn main() -> ExitCode {
     }
 }
 
+/// Prints a subcommand's failure, if any, and gives its exit code.
+fn report(what: &str, result: Result<(), String>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            msg::say(format_args!("{what}: {err}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Parses the arguments. Problems with the tool's own flags never stop the
 /// command: they come back in `warnings` and the flag is ignored.
 fn parse(args: Vec<OsString>, warnings: &mut Vec<String>) -> Result<Invocation, String> {
-    let mut args = args.into_iter();
-    let mut mem = None;
-    let mut first = true;
-    while let Some(arg) = args.next() {
-        let text = arg.to_str().unwrap_or("");
-        if first {
-            first = false;
-            if text == "status" {
-                return match args.next() {
-                    None => Ok(Invocation::Status),
-                    Some(extra) => Err(format!(
-                        "status takes no arguments, got `{}`",
-                        extra.to_string_lossy()
-                    )),
-                };
-            }
-            if text == "init" {
-                return Ok(Invocation::Init(init::parse(args.collect())));
-            }
-            if RESERVED.contains(&text) {
+    let mut args = args.into_iter().peekable();
+    let first = args.peek().and_then(|a| a.to_str()).map(str::to_owned);
+    match first.as_deref() {
+        Some(sub @ ("status" | "history")) => {
+            args.next();
+            if let Some(extra) = args.next() {
                 return Err(format!(
-                    "`pace {text}` is not in this version; to run a command named {text}, use `pace -- {text}`"
+                    "{sub} takes no arguments, got `{}`",
+                    extra.to_string_lossy()
                 ));
             }
+            return Ok(if sub == "status" {
+                Invocation::Status
+            } else {
+                Invocation::History
+            });
         }
+        Some("init") => {
+            args.next();
+            return Ok(Invocation::Init(init::parse(args.collect())));
+        }
+        Some("why") => {
+            args.next();
+            return match run_args(args, warnings) {
+                Ok(Invocation::Run(opts)) => Ok(Invocation::Why(opts)),
+                Err(err) => Err(format!("why: {err}")),
+                other => other,
+            };
+        }
+        Some(text) if RESERVED.contains(&text) => {
+            return Err(format!(
+                "`pace {text}` is not in this version; to run a command named {text}, use `pace -- {text}`"
+            ));
+        }
+        _ => {}
+    }
+    run_args(args, warnings)
+}
+
+/// The tool's flags, then the command.
+#[derive(Default)]
+struct Flags {
+    mem: Option<u64>,
+    name: Option<String>,
+    timeout: Option<Duration>,
+}
+
+/// Parses the run form: flags, then the command.
+fn run_args(
+    mut args: impl Iterator<Item = OsString>,
+    warnings: &mut Vec<String>,
+) -> Result<Invocation, String> {
+    let mut flags = Flags::default();
+    while let Some(arg) = args.next() {
+        let text = arg.to_str().unwrap_or("");
         match text {
-            "--" => return command(args.collect(), mem),
+            "--" => return command(args.collect(), flags),
             "-h" | "--help" => return Ok(Invocation::Help),
             "-V" | "--version" => return Ok(Invocation::Version),
             _ if VALUE_FLAGS.contains(&text) => {
                 let Some(value) = args.next() else {
                     return Err(format!("{text} needs a value, and no command was given"));
                 };
-                flag(text, &value.to_string_lossy(), &mut mem, warnings);
+                flag(text, &value.to_string_lossy(), &mut flags, warnings);
             }
             _ if text.starts_with("--") && text.contains('=') => {
                 let (name, value) = text.split_once('=').unwrap_or((text, ""));
-                flag(name, value, &mut mem, warnings);
+                flag(name, value, &mut flags, warnings);
             }
             _ if text.starts_with('-') && text.len() > 1 => warnings.push(format!(
                 "unknown option `{text}` ignored; put `--` before a command that starts with `-`"
@@ -159,18 +209,24 @@ fn parse(args: Vec<OsString>, warnings: &mut Vec<String>) -> Result<Invocation, 
             _ if arg.as_encoded_bytes().first() == Some(&b'-') && arg.len() > 1 => warnings.push(
                 format!("unknown option `{}` ignored", arg.to_string_lossy()),
             ),
-            _ => return command(std::iter::once(arg).chain(args).collect(), mem),
+            _ => return command(std::iter::once(arg).chain(args).collect(), flags),
         }
     }
     Err("no command given".into())
 }
 
 /// Applies flag `name` with `value`, or warns that it is ignored.
-fn flag(name: &str, value: &str, mem: &mut Option<u64>, warnings: &mut Vec<String>) {
+fn flag(name: &str, value: &str, flags: &mut Flags, warnings: &mut Vec<String>) {
     match name {
         "--mem" => match size::parse(value) {
-            Ok(bytes) => *mem = Some(bytes),
+            Ok(bytes) => flags.mem = Some(bytes),
             Err(err) => warnings.push(format!("--mem ignored: {err}")),
+        },
+        "--name" if value.trim().is_empty() => warnings.push("--name ignored: empty".into()),
+        "--name" => flags.name = Some(value.to_string()),
+        "--timeout" => match duration::parse(value) {
+            Ok(timeout) => flags.timeout = Some(timeout),
+            Err(err) => warnings.push(format!("--timeout ignored: {err}")),
         },
         _ if VALUE_FLAGS.contains(&name) => {
             warnings.push(format!("{name} is not in this version of pace; ignored"))
@@ -179,9 +235,14 @@ fn flag(name: &str, value: &str, mem: &mut Option<u64>, warnings: &mut Vec<Strin
     }
 }
 
-fn command(command: Vec<OsString>, mem: Option<u64>) -> Result<Invocation, String> {
+fn command(command: Vec<OsString>, flags: Flags) -> Result<Invocation, String> {
     if command.is_empty() {
         return Err("no command given".into());
     }
-    Ok(Invocation::Run(RunOpts { command, mem }))
+    Ok(Invocation::Run(RunOpts {
+        command,
+        mem: flags.mem,
+        name: flags.name,
+        timeout: flags.timeout,
+    }))
 }

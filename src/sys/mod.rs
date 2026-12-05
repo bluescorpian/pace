@@ -6,6 +6,7 @@
 //! the callers turn into running the command unqueued.
 
 use std::io;
+use std::time::Duration;
 
 use crate::capacity::Capacity;
 use crate::record::ProcId;
@@ -50,6 +51,14 @@ pub fn memory() -> io::Result<Capacity> {
     os::memory()
 }
 
+/// Memory pressure, in percent: on Linux the `some avg10` figure of
+/// `/proc/pressure/memory` (PSI), the share of the last ten seconds in which
+/// at least one task stalled waiting for memory. None elsewhere, and where
+/// the kernel has no PSI.
+pub fn pressure() -> Option<f64> {
+    os::pressure()
+}
+
 pub fn process(pid: u32) -> Probe {
     os::process(pid)
 }
@@ -91,6 +100,71 @@ pub fn is_alive(id: ProcId) -> bool {
 /// shows them.
 pub fn ancestors() -> Vec<ProcId> {
     os::ancestors()
+}
+
+/// A process tree's usage at one moment (decision 15). The tree is the root,
+/// its descendants by parent pid, and every process in the root's process
+/// group when the root leads one (which catches a daemonised grandchild
+/// that its parent no longer owns). Work done by a container or another
+/// service on the tree's behalf is not in it and reads low.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TreeUsage {
+    /// The tree's processes, root first.
+    pub pids: Vec<u32>,
+    /// Memory the tree holds that is not reclaimable cache, in bytes:
+    ///
+    /// - Linux: resident anonymous and shared memory plus swapped-out
+    ///   anonymous memory (`RssAnon + RssShmem + VmSwap` from
+    ///   `/proc/<pid>/status`), summed. File-backed pages are page cache,
+    ///   which `MemAvailable` already counts as available. Shared memory
+    ///   mapped by several processes is counted in each.
+    /// - macOS: each process's physical footprint (`ri_phys_footprint`),
+    ///   which includes its compressed memory, summed.
+    /// - Windows: measured through the job object instead; see
+    ///   `child::Monitor`.
+    pub mem: u64,
+    /// CPU time used by the tree so far, including descendants that have
+    /// exited and been waited for by a process still in the tree.
+    pub cpu: Duration,
+    /// The largest peak any one process in the tree has reached in its life,
+    /// as the OS keeps it (Linux `VmHWM`, resident memory file pages
+    /// included; macOS `ri_lifetime_max_phys_footprint`), in bytes: catches a
+    /// spike between samples.
+    pub top_peak: u64,
+}
+
+/// Measures the process tree rooted at `root` (see [`TreeUsage`]).
+pub fn tree(root: u32) -> io::Result<TreeUsage> {
+    os::tree(root)
+}
+
+/// The members of a tree: `root`, its descendants through `parents`
+/// (pid, parent pid, process group), and the members of the process group
+/// `root` leads, if it leads one.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+fn members(root: u32, procs: &[(u32, u32, u32)]) -> Vec<u32> {
+    let mut found = vec![root];
+    let mut i = 0;
+    while i < found.len() {
+        let parent = found[i];
+        for &(pid, ppid, _) in procs {
+            if ppid == parent && !found.contains(&pid) {
+                found.push(pid);
+            }
+        }
+        i += 1;
+    }
+    let leads = procs
+        .iter()
+        .any(|&(pid, _, pgrp)| pid == root && pgrp == root);
+    if leads {
+        for &(pid, _, pgrp) in procs {
+            if pgrp == root && !found.contains(&pid) {
+                found.push(pid);
+            }
+        }
+    }
+    found
 }
 
 /// How far [`ancestors`] climbs before giving up.

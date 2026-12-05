@@ -1,5 +1,5 @@
 //! Running a command under the scheduler: the bare-prefix form,
-//! `pace [--mem SIZE] [--] COMMAND...`.
+//! `pace [--mem SIZE] [--name NAME] [--timeout DURATION] [--] COMMAND...`.
 //!
 //! Fail-open: if anything about scheduling fails before the command starts,
 //! the command runs unqueued and a `pace: warning:` line says why, every
@@ -8,11 +8,19 @@
 
 use std::ffi::OsString;
 use std::io;
+use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::capacity;
 use crate::child::{self, JOB_ENV};
 use crate::decide::{Decision, Waiting, decide};
+use crate::duration;
+use crate::estimate::{self, Limit, LimitFrom, MemEstimate, MemFrom};
+use crate::guard::{self, Held, Verdict};
+use crate::history::{self, Run};
+use crate::identity::Identity;
+use crate::measure::{self, Tracker};
 use crate::msg;
 use crate::paths;
 use crate::record::{MemSource, Priority, ProcId, RULES, Record, State, now_ms};
@@ -21,11 +29,138 @@ use crate::size;
 use crate::store::{Job, Locked, Store};
 use crate::sys;
 
+/// Environment form of `--timeout` (decision 24), which a session or a
+/// worktree's environment can set; the flag wins.
+pub const TIMEOUT_ENV: &str = "PACE_TIMEOUT";
+
+/// The exit status of a job stopped for passing its runtime limit, as
+/// `timeout(1)` uses.
+pub const TIMED_OUT: i32 = 124;
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct RunOpts {
     /// The command and its arguments; never empty.
     pub command: Vec<OsString>,
     /// `--mem`, in bytes.
     pub mem: Option<u64>,
+    /// `--name`: the key history knows the job by, in place of its command
+    /// line.
+    pub name: Option<String>,
+    /// `--timeout`: the job's runtime limit; zero for none.
+    pub timeout: Option<Duration>,
+}
+
+impl RunOpts {
+    /// The job's identity, run from the current directory.
+    pub fn identity(&self) -> Identity {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let command = self
+            .command
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        Identity::new(command, self.name.clone(), &cwd)
+    }
+
+    /// `--timeout`, else `PACE_TIMEOUT`; a bad value of the latter is warned
+    /// about and ignored.
+    pub fn timeout(&self) -> Option<Duration> {
+        self.timeout.or_else(|| {
+            let text = std::env::var(TIMEOUT_ENV)
+                .ok()
+                .filter(|t| !t.trim().is_empty())?;
+            duration::parse(&text)
+                .map_err(|err| msg::warn(format_args!("{TIMEOUT_ENV} ignored: {err}")))
+                .ok()
+        })
+    }
+}
+
+/// What history says about a job, worked out when it joins the queue.
+pub struct Plan {
+    pub identity: Identity,
+    pub mem: MemEstimate,
+    pub limit: Limit,
+}
+
+impl Plan {
+    /// Reads history under `locked` and works out the job's plan. History
+    /// that cannot be read is warned about and the job treated as never
+    /// seen: it never stops the command.
+    pub fn make(locked: &Locked<'_>, opts: &RunOpts, settings: &Settings) -> Plan {
+        let runs = history::load(locked).unwrap_or_else(|err| {
+            msg::warn(format_args!("cannot read history ({err}); using defaults"));
+            vec![]
+        });
+        let identity = opts.identity();
+        let mem = estimate::expected_mem(&runs, &identity, opts.mem, settings);
+        let limit = estimate::runtime_limit(&runs, &identity, opts.timeout(), settings);
+        Plan {
+            identity,
+            mem,
+            limit,
+        }
+    }
+}
+
+impl Plan {
+    /// The record of a job with this plan joining the queue as `seq` at
+    /// `now_ms`.
+    pub fn record(&self, seq: u64, wrapper: ProcId, now_ms: u64) -> Record {
+        let mem_source = match self.mem.from {
+            MemFrom::Flag => MemSource::Flag,
+            MemFrom::History { .. } => MemSource::History,
+            MemFrom::Default => MemSource::Default,
+        };
+        Record {
+            rules: RULES,
+            seq,
+            state: State::Waiting,
+            priority: Priority::Normal,
+            arrived_ms: now_ms,
+            refreshed_ms: now_ms,
+            started_ms: None,
+            command: self.identity.command.clone(),
+            cwd: self.identity.cwd.clone(),
+            expected_mem: self.mem.bytes,
+            mem_source: Some(mem_source),
+            wrapper,
+            root: None,
+            measured_mem: None,
+            runtime_limit_secs: self.limit.after.map(|d| d.as_secs().max(1)),
+        }
+    }
+}
+
+/// How `pace why` and the queue lines describe where an expected size came
+/// from.
+pub fn describe_mem(mem: &MemEstimate, settings: &Settings) -> String {
+    match mem.from {
+        MemFrom::Flag => "from --mem".into(),
+        MemFrom::History { tier, runs } => format!(
+            "the {}th percentile of the peaks of {runs} recent run{} {}",
+            settings.mem_percentile,
+            if runs == 1 { "" } else { "s" },
+            tier.describe()
+        ),
+        MemFrom::Default => "the default for a job never seen".into(),
+    }
+}
+
+/// How `pace why` and the stop line describe where a runtime limit came from.
+pub fn describe_limit(limit: &Limit, settings: &Settings) -> String {
+    match limit.from {
+        LimitFrom::Flag if limit.after.is_none() => "none (--timeout 0)".into(),
+        LimitFrom::Flag => "set by --timeout or PACE_TIMEOUT".into(),
+        LimitFrom::History { tier, longest } => format!(
+            "{}x the longest recent success {} ({}), at least {}",
+            settings.limit_factor,
+            tier.describe(),
+            msg::duration(longest),
+            msg::duration(Duration::from_secs(settings.limit_floor_secs))
+        ),
+        LimitFrom::Ceiling => "the ceiling for a command with no recorded success".into(),
+    }
 }
 
 pub fn run(opts: RunOpts) -> ! {
@@ -53,7 +188,10 @@ pub fn run(opts: RunOpts) -> ! {
     };
     match queue.join() {
         Ok(Joined::Nested) => child::run_direct(&opts.command),
-        Ok(Joined::Queued(job, record)) => queue.wait_and_run(job, record),
+        Ok(Joined::Queued(job, queued)) => {
+            let (record, plan) = *queued;
+            queue.wait_and_run(job, record, plan)
+        }
         Err(err) => failed(err.to_string()),
     }
 }
@@ -61,8 +199,8 @@ pub fn run(opts: RunOpts) -> ! {
 enum Joined {
     /// A copy of the tool inside a live job: run there and record nothing.
     Nested,
-    /// In the queue, as this job and record.
-    Queued(Job, Record),
+    /// In the queue, as this job and record, with its plan.
+    Queued(Job, Box<(Record, Plan)>),
 }
 
 struct Queue<'a> {
@@ -84,38 +222,11 @@ impl Queue<'_> {
         // Fail before joining if memory cannot be read at all.
         capacity::read().map_err(io::Error::other)?;
         child::install_handlers()?;
-        let (expected_mem, mem_source) = match self.opts.mem {
-            Some(mem) => (mem, MemSource::Flag),
-            None => (self.settings.default_mem.0, MemSource::Default),
-        };
+        let plan = Plan::make(&locked, self.opts, self.settings);
         let wrapper = sys::current()?;
-        let cwd = std::env::current_dir()
-            .map(|d| d.to_string_lossy().into_owned())
-            .unwrap_or_default();
         let now = now_ms();
-        let (job, record) = locked.create(|seq| Record {
-            rules: RULES,
-            seq,
-            state: State::Waiting,
-            priority: Priority::Normal,
-            arrived_ms: now,
-            refreshed_ms: now,
-            started_ms: None,
-            command: self
-                .opts
-                .command
-                .iter()
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect(),
-            cwd,
-            expected_mem,
-            mem_source: Some(mem_source),
-            wrapper,
-            root: None,
-            measured_mem: None,
-            runtime_limit_secs: None,
-        })?;
-        Ok(Joined::Queued(job, record))
+        let (job, record) = locked.create(|seq| plan.record(seq, wrapper, now))?;
+        Ok(Joined::Queued(job, Box::new((record, plan))))
     }
 
     /// Whether this copy runs inside a live job (decision 10): the job its
@@ -147,7 +258,7 @@ impl Queue<'_> {
 
     /// Waits for admission, runs the command, leaves the queue and exits the
     /// way the command did.
-    fn wait_and_run(&self, job: Job, mut record: Record) -> ! {
+    fn wait_and_run(&self, job: Job, mut record: Record, plan: Plan) -> ! {
         let (waited, locked) = match self.wait_turn(&mut record) {
             Ok(admitted) => admitted,
             Err(Interrupted(signal)) => {
@@ -193,15 +304,119 @@ impl Queue<'_> {
             ));
         }
         drop(locked);
-        let status = running.wait();
-        self.leave(job);
-        match status {
+        let started = Instant::now();
+        let (ended, supervised) = self.supervise(running, &record, &plan, started);
+        let duration = started.elapsed();
+        let measured = supervised.tracker.finish(duration, ended.totals);
+        let (exit_code, signal) = match &ended.status {
+            Ok(status) => child::exit_parts(status),
+            Err(_) => (None, None),
+        };
+        let run = Run {
+            ended_ms: now_ms(),
+            id: plan.identity.clone(),
+            duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+            priority: Some(record.priority),
+            wait_ms: record
+                .started_ms
+                .map(|started| started.saturating_sub(record.arrived_ms)),
+            peak_mem: measured.peak_mem,
+            mean_cores: measured.mean_cores,
+            peak_cores: measured.peak_cores,
+            exit_code,
+            signal,
+            timed_out: Some(supervised.timed_out),
+            expected_mem: Some(record.expected_mem),
+        };
+        match self.lock() {
+            Ok(locked) => {
+                if let Err(err) = history::append(&locked, &run, self.settings) {
+                    msg::warn(format_args!("could not record the run in history ({err})"));
+                }
+                locked.remove(job);
+            }
+            Err(err) => {
+                msg::warn(format_args!("could not record the run in history ({err})"));
+                drop(job);
+            }
+        }
+        if supervised.timed_out {
+            msg::say(format_args!(
+                "job {} was stopped at its runtime limit; exiting {TIMED_OUT}",
+                record.seq
+            ));
+            std::process::exit(TIMED_OUT);
+        }
+        match ended.status {
             Ok(status) => child::exit_like(status),
             Err(err) => {
                 msg::say(format_args!("lost track of the command: {err}"));
                 std::process::exit(1)
             }
         }
+    }
+
+    /// Waits for the job while sampling its tree beside it, keeping the
+    /// record's measured memory current and stopping the job at its runtime
+    /// limit. The sampler is stopped before the child is reaped, so it never
+    /// signals a pid that may have been reused.
+    fn supervise(
+        &self,
+        running: child::Job,
+        record: &Record,
+        plan: &Plan,
+        started: Instant,
+    ) -> (child::Ended, measure::Supervised) {
+        let monitor = running.monitor();
+        let fixed = std::env::var(measure::PEAK_ENV)
+            .ok()
+            .and_then(|text| size::parse(&text).ok());
+        let (stop, stopped) = mpsc::channel::<()>();
+        let mut live = record.clone();
+        let seq = record.seq;
+        let limit = plan.limit;
+        std::thread::scope(|scope| {
+            let sampler = scope.spawn(move || {
+                measure::supervise(
+                    monitor,
+                    Tracker::new(fixed),
+                    started,
+                    self.settings.sample_interval(),
+                    limit.after,
+                    self.settings.stop_grace(),
+                    stopped,
+                    |mem| {
+                        live.measured_mem = Some(mem);
+                        live.refreshed_ms = now_ms();
+                        // A sample that cannot be written is replaced by the
+                        // next; waiting long for the lock would delay the
+                        // runtime limit.
+                        if let Ok(locked) = self.store.lock(self.settings.poll_interval()) {
+                            let _ = locked.write(&live);
+                        }
+                    },
+                    || {
+                        msg::say(format_args!(
+                            "job {seq} passed its runtime limit of {} ({}); stopping it",
+                            msg::duration(limit.after.unwrap_or_default()),
+                            describe_limit(&limit, self.settings)
+                        ))
+                    },
+                )
+            });
+            running.wait(|| {
+                drop(stop);
+                let supervised = sampler.join().unwrap_or_else(|_| measure::Supervised {
+                    tracker: Tracker::new(fixed),
+                    timed_out: false,
+                });
+                if supervised.timed_out {
+                    // Whatever of the tree outlived its root.
+                    monitor.stop(true);
+                }
+                supervised
+            })
+        })
     }
 
     /// Polls until the job may start, then marks `record` as running, on
@@ -213,6 +428,9 @@ impl Queue<'_> {
     fn wait_turn(&self, record: &mut Record) -> Result<(Option<Duration>, Locked<'_>), Stop> {
         let began = Instant::now();
         let mut next_notice: Option<Instant> = None;
+        // When the guards began holding this job while nothing else ran
+        // (decision 12a).
+        let mut lone_held_since: Option<u64> = None;
         loop {
             let locked = self.lock()?;
             let records: Vec<Record> = locked
@@ -222,15 +440,54 @@ impl Queue<'_> {
                 .collect();
             let capacity = capacity::read().map_err(io::Error::other)?;
             let now = now_ms();
-            match decide(&records, record, capacity, now, self.settings.stale_after()) {
+            let why = match decide(&records, record, capacity, now, self.settings.stale_after()) {
+                Decision::Wait(waiting) => {
+                    lone_held_since = None;
+                    Some(Why::Memory(waiting))
+                }
                 Decision::Start => {
+                    let pressure = capacity::pressure();
+                    let verdict = guard::check(
+                        &records,
+                        record,
+                        capacity,
+                        pressure,
+                        now,
+                        lone_held_since,
+                        self.settings,
+                    );
+                    match verdict {
+                        Verdict::Pass => None,
+                        Verdict::Overridden(held) => {
+                            msg::warn(format_args!(
+                                "job {} starting although {}: nothing else is running and it has \
+                                 been held for {}",
+                                record.seq,
+                                describe_held(&held),
+                                msg::duration(Duration::from_secs(self.settings.lone_hold_secs))
+                            ));
+                            None
+                        }
+                        Verdict::Hold(held) => {
+                            if guard::alone(&records, record) {
+                                lone_held_since.get_or_insert(now);
+                            } else {
+                                lone_held_since = None;
+                            }
+                            Some(Why::Guard(held))
+                        }
+                    }
+                }
+            };
+            match why {
+                None => {
                     record.state = State::Running;
                     record.started_ms = Some(now);
                     record.refreshed_ms = now;
                     locked.write(record)?;
                     return Ok((next_notice.map(|_| began.elapsed()), locked));
                 }
-                Decision::Wait(why) => {
+                Some(why) => {
                     record.refreshed_ms = now;
                     locked.write(record)?;
                     drop(locked);
@@ -267,25 +524,14 @@ impl Queue<'_> {
 
     /// The queue line (decision 28): what the job waits for, and that it
     /// will start by itself.
-    fn announce(&self, seq: u64, why: &Waiting, waited: Option<Duration>) {
-        let running = match why.running {
-            1 => "1 running job".to_string(),
-            n => format!("{n} running jobs"),
-        };
-        let ahead = match why.ahead {
-            0 => String::new(),
-            1 => ", 1 job ahead".to_string(),
-            n => format!(", {n} jobs ahead"),
-        };
+    fn announce(&self, seq: u64, why: &Why, waited: Option<Duration>) {
         let state = match waited {
             None => format!("queued as job {seq}"),
             Some(waited) => format!("job {seq} still queued after {}", msg::duration(waited)),
         };
         msg::say(format_args!(
-            "{state}: needs {}, {} free after {running}{ahead}. It starts by itself when memory \
-             allows; do not run this command again.",
-            size::format(why.need),
-            size::format_signed(why.free),
+            "{state}: {}. It starts by itself; do not run this command again.",
+            why.describe()
         ));
     }
 
@@ -308,5 +554,57 @@ use Stop::{Failed, Interrupted};
 impl From<io::Error> for Stop {
     fn from(err: io::Error) -> Stop {
         Failed(err)
+    }
+}
+
+/// Why a job waits: the memory reservation, or a guard.
+pub enum Why {
+    Memory(Waiting),
+    Guard(Held),
+}
+
+impl Why {
+    pub fn describe(&self) -> String {
+        match self {
+            Why::Memory(why) => {
+                let running = match why.running {
+                    1 => "1 running job".to_string(),
+                    n => format!("{n} running jobs"),
+                };
+                let ahead = match why.ahead {
+                    0 => String::new(),
+                    1 => ", 1 job ahead".to_string(),
+                    n => format!(", {n} jobs ahead"),
+                };
+                format!(
+                    "needs {}, {} free after {running}{ahead}",
+                    size::format(why.need),
+                    size::format_signed(why.free),
+                )
+            }
+            Why::Guard(held) => describe_held(held),
+        }
+    }
+}
+
+/// A guard's hold, with its numbers.
+pub fn describe_held(held: &Held) -> String {
+    match held {
+        Held::Pressure {
+            pct,
+            threshold,
+            available,
+            floor,
+        } => format!(
+            "memory pressure is {pct:.1}% (blocking from {threshold}%) with {} available, under \
+             the floor of {}",
+            size::format(*available),
+            size::format(*floor)
+        ),
+        Held::ColdSpacing { ago, spacing } => format!(
+            "a job never seen before started {} ago, and such starts are {} apart",
+            msg::duration(*ago),
+            msg::duration(*spacing)
+        ),
     }
 }

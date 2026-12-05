@@ -45,6 +45,19 @@ impl Drop for Owned {
     }
 }
 
+/// Windows measures a job's tree through its job object (`child::Monitor`).
+pub fn tree(_root: u32) -> io::Result<super::TreeUsage> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "use the job object",
+    ))
+}
+
+/// No pressure reading on this OS (see `sys::pressure`).
+pub fn pressure() -> Option<f64> {
+    None
+}
+
 pub fn process(pid: u32) -> Probe {
     // SAFETY: plain call; a null handle means failure.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };

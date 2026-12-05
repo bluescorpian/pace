@@ -15,7 +15,10 @@ use serde::{Deserialize, Serialize};
 /// The version of the scheduling rules this build applies. Bump it when the
 /// start decision changes in a way older copies would not follow; a copy
 /// never lets a waiter running older rules hold the queue for it.
-pub const RULES: u32 = 1;
+///
+/// 2: the guards of decision 12 (memory pressure, spacing never-seen starts)
+/// hold starts that rules 1 would make.
+pub const RULES: u32 = 2;
 
 /// A process, identified so that a reused pid is not mistaken for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +61,8 @@ pub enum MemSource {
     Default,
     /// `--mem` on the command line.
     Flag,
+    /// The job's recorded runs (decision 11). Added in rules 2.
+    History,
     #[serde(other)]
     Unknown,
 }
@@ -91,11 +96,14 @@ pub struct Record {
     /// The job's root process, once it has started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<ProcId>,
-    /// The job's last measured memory, in bytes. Nothing measures it yet, so
-    /// a running job is assumed not to have grown into any of its promise.
+    /// The job's last measured memory, in bytes: its process tree, sampled
+    /// by its wrapper every `sample_interval_ms` (decision 15). Unknown
+    /// until the first sample, when the job is assumed not to have grown
+    /// into any of its promise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measured_mem: Option<u64>,
-    /// The runtime limit, in seconds. None: no limit known.
+    /// The runtime limit, in seconds, counted from the start (decision 24).
+    /// None: no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_limit_secs: Option<u64>,
 }

@@ -1,0 +1,259 @@
+//! Recorded runs (decision 14): every run of a job in its own right, kept on
+//! this machine in `<dir>/history.jsonl`, one JSON object per line, readable
+//! only by its user (command lines can carry secrets).
+//!
+//! Runs follow the compatibility rules at the top of [`crate::record`]: every
+//! field but the few every version writes is optional, and a reader ignores
+//! fields it does not know. Lines are kept as written when the file is
+//! compacted, so a newer version's fields survive an older one's rewrite.
+//! Reads and writes happen under the global lock.
+
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::identity::Identity;
+use crate::record::Priority;
+use crate::settings::Settings;
+use crate::store::Locked;
+
+/// The history file's name inside the state directory.
+pub const FILE_NAME: &str = "history.jsonl";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Run {
+    /// When the run ended, in milliseconds since the Unix epoch.
+    pub ended_ms: u64,
+    pub id: Identity,
+    /// How long the command ran, in milliseconds.
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
+    /// How long it waited in the queue, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+    /// The process tree's peak memory, in bytes; None if it could not be
+    /// measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_mem: Option<u64>,
+    /// CPU time over wall time: the cores used on average.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_cores: Option<f64>,
+    /// The most cores used over one sampling interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_cores: Option<f64>,
+    /// The exit code, or None if the command died by a signal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// The signal that ended the command, on Unix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    /// Whether the tool stopped it for passing its runtime limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_out: Option<bool>,
+    /// The memory it was expected to need when it was admitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_mem: Option<u64>,
+}
+
+impl Run {
+    /// Exited 0 and was not stopped.
+    pub fn succeeded(&self) -> bool {
+        self.exit_code == Some(0) && self.timed_out != Some(true)
+    }
+
+    /// A run that failed within `fast_failure_secs`: recorded, but it feeds
+    /// no estimate (decision 14).
+    pub fn fast_failure(&self, settings: &Settings) -> bool {
+        !self.succeeded() && self.duration_ms < settings.fast_failure_secs.saturating_mul(1000)
+    }
+}
+
+fn path(dir: &Path) -> PathBuf {
+    dir.join(FILE_NAME)
+}
+
+/// Every recorded run, oldest first. Lines that cannot be read (a write cut
+/// short, a format this version cannot parse) are skipped.
+pub fn load(locked: &Locked<'_>) -> io::Result<Vec<Run>> {
+    Ok(lines(&path(locked.dir()))?
+        .iter()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect())
+}
+
+fn lines(path: &Path) -> io::Result<Vec<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(String::from)
+            .collect()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(vec![]),
+        Err(err) => Err(err),
+    }
+}
+
+/// Records a run, keeping at most `history_runs` per command (by its
+/// directory-tier identity) and `history_total_runs` in all, the oldest
+/// dropped first.
+pub fn append(locked: &Locked<'_>, run: &Run, settings: &Settings) -> io::Result<()> {
+    let path = path(locked.dir());
+    let line = serde_json::to_string(run).map_err(io::Error::other)?;
+    let mut existing = lines(&path)?;
+    existing.push(line.clone());
+    let kept = compact(&existing, settings);
+    if kept.len() == existing.len() {
+        // Nothing to drop: append, after ending a line cut short by a
+        // writer that died mid-write.
+        let cut_short = fs::read(&path)
+            .map(|bytes| bytes.last().is_some_and(|&b| b != b'\n'))
+            .unwrap_or(false);
+        let mut file = private_file(&path, true)?;
+        let prefix = if cut_short { "\n" } else { "" };
+        return file.write_all(format!("{prefix}{line}\n").as_bytes());
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let mut text = kept.join("\n");
+    text.push('\n');
+    private_file(&tmp, false)?.write_all(text.as_bytes())?;
+    fs::rename(&tmp, &path)
+}
+
+/// The lines to keep, in order. Unreadable lines are dropped.
+fn compact(lines: &[String], settings: &Settings) -> Vec<String> {
+    let parsed: Vec<Option<Run>> = lines.iter().map(|l| serde_json::from_str(l).ok()).collect();
+    let mut per_key: HashMap<(Vec<String>, Option<String>, String), usize> = HashMap::new();
+    let mut keep = vec![false; lines.len()];
+    let mut total = 0;
+    for (i, run) in parsed.iter().enumerate().rev() {
+        let Some(run) = run else { continue };
+        let key = (
+            run.id.command.clone(),
+            run.id.name.clone(),
+            run.id.cwd.clone(),
+        );
+        let count = per_key.entry(key).or_default();
+        if *count < settings.history_runs && total < settings.history_total_runs {
+            *count += 1;
+            total += 1;
+            keep[i] = true;
+        }
+    }
+    lines
+        .iter()
+        .zip(keep)
+        .filter(|(_, keep)| *keep)
+        .map(|(line, _)| line.clone())
+        .collect()
+}
+
+#[cfg(unix)]
+fn private_file(path: &Path, append: bool) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .create(true)
+        .append(append)
+        .write(true)
+        .truncate(!append)
+        .mode(0o600)
+        .open(path)
+}
+
+/// On Windows the file inherits the per-user state directory's access list.
+#[cfg(not(unix))]
+fn private_file(path: &Path, append: bool) -> io::Result<fs::File> {
+    OpenOptions::new()
+        .create(true)
+        .append(append)
+        .write(true)
+        .truncate(!append)
+        .open(path)
+}
+
+/// `pace history`: every recorded run, oldest first, on stdout (decision
+/// 30).
+pub fn print() -> Result<(), String> {
+    use std::fmt::Write as _;
+    use std::time::Duration;
+
+    use crate::{msg, paths, record, size, store::Store};
+
+    let dir = paths::state_dir()?;
+    let store = Store::open(&dir)
+        .map_err(|err| format!("cannot use state directory {}: {err}", dir.display()))?;
+    let (settings, warnings) = Settings::load(&dir);
+    for warning in warnings {
+        msg::warn(warning);
+    }
+    let runs = store
+        .lock(settings.lock_timeout())
+        .and_then(|locked| load(&locked))
+        .map_err(|err| err.to_string())?;
+    let mut out = String::new();
+    if runs.is_empty() {
+        out.push_str("no runs recorded\n");
+    } else {
+        let now = record::now_ms();
+        let ms = |ms: u64| msg::duration(Duration::from_millis(ms));
+        let rows: Vec<[String; 8]> = runs
+            .iter()
+            .map(|run| {
+                let exit = match (run.timed_out, run.exit_code, run.signal) {
+                    (Some(true), _, _) => "stopped".to_string(),
+                    (_, Some(code), _) => code.to_string(),
+                    (_, None, Some(signal)) => format!("signal {signal}"),
+                    _ => "?".to_string(),
+                };
+                let cores = match (run.mean_cores, run.peak_cores) {
+                    (Some(mean), Some(peak)) => format!("{mean:.1}/{peak:.1}"),
+                    (Some(mean), None) => format!("{mean:.1}/?"),
+                    _ => "?".to_string(),
+                };
+                [
+                    format!("{} ago", ms(now.saturating_sub(run.ended_ms))),
+                    exit,
+                    run.wait_ms.map_or("?".into(), ms),
+                    ms(run.duration_ms),
+                    run.peak_mem.map_or("?".into(), size::format),
+                    cores,
+                    run.id.cwd.clone(),
+                    run.id.label(),
+                ]
+            })
+            .collect();
+        let header = [
+            "ENDED", "EXIT", "WAITED", "TOOK", "PEAK", "CORES", "DIR", "COMMAND",
+        ]
+        .map(String::from);
+        let mut widths = [0usize; 8];
+        for row in std::iter::once(&header).chain(&rows) {
+            for (width, cell) in widths.iter_mut().zip(row) {
+                *width = (*width).max(cell.chars().count());
+            }
+        }
+        for row in std::iter::once(&header).chain(&rows) {
+            let cells: Vec<String> = row
+                .iter()
+                .zip(widths)
+                .enumerate()
+                .map(|(i, (cell, width))| {
+                    if i == 7 {
+                        cell.clone()
+                    } else {
+                        format!("{cell:<width$}")
+                    }
+                })
+                .collect();
+            writeln!(out, "{}", cells.join("  ")).ok();
+        }
+    }
+    io::stdout()
+        .write_all(out.as_bytes())
+        .map_err(|err| err.to_string())
+}

@@ -8,6 +8,7 @@
 //! <dir>/lock             global lock (decision 7)
 //! <dir>/seq              next sequence number
 //! <dir>/config.toml      settings (optional)
+//! <dir>/history.jsonl    recorded runs (see crate::history)
 //! <dir>/jobs/<seq>.json  a job's record
 //! <dir>/jobs/<seq>.lock  held by the job's wrapper for its whole life (decision 6)
 //! <dir>/jobs/<seq>.unknown  when checks of an orphaned job's root began to be
@@ -139,6 +140,11 @@ impl Store {
 }
 
 impl Locked<'_> {
+    /// The state directory, for other files kept under the global lock.
+    pub fn dir(&self) -> &Path {
+        &self.store.dir
+    }
+
     /// Every live job's record, removing the records of jobs that are gone.
     ///
     /// A record that cannot be parsed but whose wrapper is alive (written by

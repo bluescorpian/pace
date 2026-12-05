@@ -8,17 +8,30 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 use std::ptr::null;
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use std::os::windows::io::AsRawHandle;
+use std::time::Duration;
+
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, HANDLE};
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectExtendedLimitInformation, SetInformationJobObject,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOBOBJECTINFOCLASS,
+    JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::ProcessStatus::{
+    K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, INFINITE, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+};
 use windows_sys::core::BOOL;
 
+use crate::child::Totals;
 use crate::msg;
+use crate::sys::TreeUsage;
 
 /// While waiting, Ctrl-C ends the wrapper the default way; its lock is
 /// released by the OS and peers remove its record.
@@ -67,7 +80,7 @@ pub fn resolve(program: &OsStr) -> OsString {
 }
 
 pub struct JobState {
-    _job: Option<JobObject>,
+    job: Option<JobObject>,
 }
 
 pub fn spawn(mut cmd: Command) -> io::Result<(Child, JobState)> {
@@ -82,11 +95,215 @@ pub fn spawn(mut cmd: Command) -> io::Result<(Child, JobState)> {
     };
     let child = cmd.spawn()?;
     ignore_console_interrupts();
-    Ok((child, JobState { _job: job }))
+    Ok((child, JobState { job }))
 }
 
-/// Nothing to do before the child is reaped on Windows.
-pub fn exited(_child: &Child) {}
+/// Waits until the child has exited. Its handle, which `Child` holds open,
+/// keeps its pid from being reused until it is reaped.
+pub fn exited(child: &Child) {
+    // SAFETY: the handle is valid while `child` lives.
+    unsafe { WaitForSingleObject(child.as_raw_handle() as HANDLE, INFINITE) };
+}
+
+/// A job object's handle, copied for the monitoring thread. The job outlives
+/// every use: see `child::Monitor`.
+#[derive(Clone, Copy)]
+pub struct Monitor {
+    job: Option<usize>,
+    child: u32,
+}
+
+pub fn monitor(child: &Child, state: &JobState) -> Monitor {
+    Monitor {
+        job: state.job.as_ref().map(|job| job.0 as usize),
+        child: child.id(),
+    }
+}
+
+impl Monitor {
+    fn job(&self) -> io::Result<HANDLE> {
+        self.job
+            .map(|job| job as HANDLE)
+            .ok_or_else(|| io::Error::other("the job's processes are not in a job object"))
+    }
+
+    /// Memory is each process's commit charge (`PrivateUsage`, the memory
+    /// the system has committed to it), summed over the job's processes
+    /// other than the wrapper. CPU time and the peak come from the job
+    /// object, the wrapper's small share included.
+    pub fn sample(&self) -> io::Result<TreeUsage> {
+        let job = self.job()?;
+        // SAFETY: no preconditions.
+        let me = unsafe { GetCurrentProcessId() };
+        let pids: Vec<u32> = job_pids(job)?.into_iter().filter(|&p| p != me).collect();
+        let mem = pids.iter().filter_map(|&pid| private_usage(pid)).sum();
+        let totals = job_totals(job);
+        Ok(TreeUsage {
+            pids,
+            mem,
+            cpu: totals.cpu.unwrap_or_default(),
+            top_peak: totals.peak_mem.unwrap_or(0),
+        })
+    }
+
+    /// Terminates every process in the job but the wrapper, in passes until
+    /// none is left (a process may start another while a pass runs). Windows
+    /// has no polite request to send a tree, so `force` changes nothing.
+    pub fn stop(&self, _force: bool) {
+        let Ok(job) = self.job() else {
+            terminate(self.child);
+            return;
+        };
+        // SAFETY: no preconditions.
+        let me = unsafe { GetCurrentProcessId() };
+        for _ in 0..20 {
+            let others: Vec<u32> = job_pids(job)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|&p| p != me)
+                .collect();
+            if others.is_empty() {
+                return;
+            }
+            for pid in others {
+                terminate(pid);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+fn terminate(pid: u32) {
+    // SAFETY: plain call; a null handle means failure.
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: valid handle with PROCESS_TERMINATE, closed once.
+    unsafe {
+        TerminateProcess(handle, 1);
+        CloseHandle(handle);
+    }
+}
+
+/// A process's commit charge, `PROCESS_MEMORY_COUNTERS_EX::PrivateUsage`;
+/// PROCESS_QUERY_LIMITED_INFORMATION is enough to read it (GetProcessMemoryInfo
+/// docs, after Windows XP).
+fn private_usage(pid: u32) -> Option<u64> {
+    // SAFETY: plain call; a null handle means failure.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: valid handle; `counters` is the _EX structure its size names,
+    // which the function accepts in place of PROCESS_MEMORY_COUNTERS.
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(
+            handle,
+            (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+            counters.cb,
+        )
+    };
+    // SAFETY: valid handle, closed once.
+    unsafe { CloseHandle(handle) };
+    (ok != 0).then_some(counters.PrivateUsage as u64)
+}
+
+/// Reads a fixed-size job information structure.
+fn query<T: Default>(job: HANDLE, class: JOBOBJECTINFOCLASS) -> io::Result<T> {
+    let mut info = T::default();
+    // SAFETY: `info` is the structure `class` names, and the length is its
+    // size.
+    let ok = unsafe {
+        QueryInformationJobObject(
+            job,
+            class,
+            (&raw mut info).cast(),
+            size_of::<T>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(info)
+    }
+}
+
+/// The pids of every process in the job (and in jobs nested in it). The
+/// list is variable-length: when it does not fit, the call is repeated with
+/// room for the number of processes it reported.
+fn job_pids(job: HANDLE) -> io::Result<Vec<u32>> {
+    let header = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+    let header_words = header.div_ceil(size_of::<usize>());
+    let mut room = 64usize;
+    for _ in 0..8 {
+        let mut buffer = vec![0usize; header_words + room];
+        let bytes = u32::try_from(buffer.len() * size_of::<usize>()).map_err(io::Error::other)?;
+        // SAFETY: `buffer` is `bytes` long and aligned for the structure,
+        // whose fields are u32 and usize.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job,
+                JobObjectBasicProcessIdList,
+                buffer.as_mut_ptr().cast(),
+                bytes,
+                std::ptr::null_mut(),
+            )
+        };
+        let more =
+            ok == 0 && io::Error::last_os_error().raw_os_error() == Some(ERROR_MORE_DATA as i32);
+        if ok == 0 && !more {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the buffer starts with the structure's header, which the
+        // call filled (also when it reports more data).
+        let list = unsafe { &*buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
+        let assigned = list.NumberOfAssignedProcesses as usize;
+        let listed = (list.NumberOfProcessIdsInList as usize).min(room);
+        if !more && listed >= assigned {
+            let start = header / size_of::<usize>();
+            return Ok(buffer[start..start + listed]
+                .iter()
+                .map(|&pid| pid as u32)
+                .collect());
+        }
+        room = assigned.max(room) * 2;
+    }
+    Err(io::Error::other("the job's process list kept growing"))
+}
+
+/// CPU time of every process ever in the job, in 100 ns ticks, and the
+/// job's peak memory (JOBOBJECT_BASIC_ACCOUNTING_INFORMATION and
+/// JOBOBJECT_EXTENDED_LIMIT_INFORMATION). Which memory the peak measures is
+/// not documented; the limits beside it are commit limits.
+fn job_totals(job: HANDLE) -> Totals {
+    let cpu =
+        query::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>(job, JobObjectBasicAccountingInformation)
+            .ok()
+            .map(|info| {
+                let ticks = u64::try_from(info.TotalUserTime).unwrap_or(0)
+                    + u64::try_from(info.TotalKernelTime).unwrap_or(0);
+                Duration::from_nanos(ticks.saturating_mul(100))
+            });
+    let peak_mem =
+        query::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>(job, JobObjectExtendedLimitInformation)
+            .ok()
+            .map(|info| info.PeakJobMemoryUsed as u64);
+    Totals { cpu, peak_mem }
+}
+
+/// Read before `finish` closes the job.
+pub fn totals(state: &JobState) -> Totals {
+    match &state.job {
+        Some(job) => job_totals(job.0),
+        None => Totals::default(),
+    }
+}
 
 /// Lifts the kill-on-close limit and closes the job (see [`JobObject`]'s
 /// `Drop`).
@@ -98,6 +315,10 @@ pub fn run_direct(mut cmd: Command) -> io::Result<ExitStatus> {
     let mut child = cmd.spawn()?;
     ignore_console_interrupts();
     child.wait()
+}
+
+pub fn signal_of(_status: &ExitStatus) -> Option<i32> {
+    None
 }
 
 pub fn exit_like(status: ExitStatus) -> ! {

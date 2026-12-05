@@ -32,12 +32,27 @@
 //!
 //! Either way the wrapper ends the way its child did: same exit code, or on
 //! Unix the same signal.
+//!
+//! While the job runs, a [`Monitor`] measures its tree and can stop it (the
+//! runtime limit, decision 24):
+//!
+//! - Unix: the tree is read from the OS's process table (`sys::tree`). It is
+//!   stopped with SIGTERM and, after a grace period, SIGKILL, sent to the
+//!   child's process group when it leads one, else to each process of the
+//!   tree as last read.
+//! - Windows: the tree is the job object. The wrapper is in that job too,
+//!   so the job cannot be terminated as a whole without killing the
+//!   wrapper; every other process in it is terminated instead, in passes until
+//!   none is left.
 
 use std::ffi::OsString;
 use std::io;
 use std::process::{Child, Command, ExitStatus};
 
+use std::time::Duration;
+
 use crate::msg;
+use crate::sys::TreeUsage;
 
 #[cfg(unix)]
 #[path = "child/unix.rs"]
@@ -80,17 +95,64 @@ pub fn spawn(command: &[OsString], seq: u64) -> io::Result<Job> {
     Ok(Job { child, os })
 }
 
+/// Measures a running job's process tree and stops it. Valid until the
+/// job's `before_reap` step (see [`Job::wait`]) returns; it must not be used
+/// after that, when the child's pid may be reused.
+#[derive(Clone, Copy)]
+pub struct Monitor(os::Monitor);
+
+impl Monitor {
+    /// The tree's usage now.
+    pub fn sample(&self) -> io::Result<TreeUsage> {
+        self.0.sample()
+    }
+
+    /// Asks the tree to stop (SIGTERM on Unix); with `force`, kills it.
+    /// Windows has no polite request for a tree and always kills.
+    pub fn stop(&self, force: bool) {
+        self.0.stop(force)
+    }
+}
+
+/// What the OS kept about a job's whole run, read once it has ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Totals {
+    /// CPU time used by the tree: on Unix, the child and every descendant
+    /// waited for by a process of the tree (getrusage(2), RUSAGE_CHILDREN);
+    /// on Windows, every process ever in the job object, the wrapper
+    /// included.
+    pub cpu: Option<Duration>,
+    /// On Unix, the largest resident peak of any one process of the tree
+    /// that was waited for (RUSAGE_CHILDREN `ru_maxrss`); on Windows, the
+    /// job object's peak memory (`PeakJobMemoryUsed`).
+    pub peak_mem: Option<u64>,
+}
+
+/// How a job ended.
+pub struct Ended {
+    pub status: io::Result<ExitStatus>,
+    pub totals: Totals,
+}
+
 impl Job {
     pub fn pid(&self) -> u32 {
         self.child.id()
     }
 
-    /// Waits for the child, passing signals on meanwhile.
-    pub fn wait(mut self) -> io::Result<ExitStatus> {
+    pub fn monitor(&self) -> Monitor {
+        Monitor(os::monitor(&self.child, &self.os))
+    }
+
+    /// Waits for the child, passing signals on meanwhile. Once it has exited,
+    /// and before it is reaped (while its pid cannot yet be reused), runs
+    /// `before_reap`: the moment to stop using the job's [`Monitor`].
+    pub fn wait<R>(mut self, before_reap: impl FnOnce() -> R) -> (Ended, R) {
         os::exited(&self.child);
+        let result = before_reap();
         let status = self.child.wait();
+        let totals = os::totals(&self.os);
         os::finish(self.os);
-        status
+        (Ended { status, totals }, result)
     }
 }
 
@@ -103,6 +165,11 @@ pub fn run_direct(command: &[OsString]) -> ! {
         Ok(status) => exit_like(status),
         Err(err) => exit_spawn_error(&command[0], &err),
     }
+}
+
+/// The exit code, and on Unix the signal, `status` records.
+pub fn exit_parts(status: &ExitStatus) -> (Option<i32>, Option<i32>) {
+    (status.code(), os::signal_of(status))
 }
 
 /// Ends the process the way `status` says the child ended.

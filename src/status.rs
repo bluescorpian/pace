@@ -49,7 +49,7 @@ pub fn status() -> Result<(), String> {
     if entries.is_empty() {
         out.push_str("no jobs running or waiting\n");
     } else {
-        let rows: Vec<[String; 6]> = entries
+        let rows: Vec<[String; 7]> = entries
             .iter()
             .map(|entry| {
                 let r = &entry.record;
@@ -71,14 +71,15 @@ pub fn status() -> Result<(), String> {
                     r.seq.to_string(),
                     state.to_string(),
                     size::format(r.expected_mem),
+                    r.measured_mem.map_or("-".into(), size::format),
                     msg::duration(Duration::from_millis(now.saturating_sub(since))),
                     pid.to_string(),
                     r.command.join(" "),
                 ]
             })
             .collect();
-        let header = ["JOB", "STATE", "MEM", "FOR", "PID", "COMMAND"].map(String::from);
-        let mut widths = [0usize; 6];
+        let header = ["JOB", "STATE", "MEM", "USED", "FOR", "PID", "COMMAND"].map(String::from);
+        let mut widths = [0usize; 7];
         for row in std::iter::once(&header).chain(&rows) {
             for (width, cell) in widths.iter_mut().zip(row) {
                 *width = (*width).max(cell.chars().count());
@@ -90,7 +91,7 @@ pub fn status() -> Result<(), String> {
                 .zip(widths)
                 .enumerate()
                 .map(|(i, (cell, width))| {
-                    if i == 5 {
+                    if i == 6 {
                         cell.clone()
                     } else {
                         format!("{cell:<width$}")

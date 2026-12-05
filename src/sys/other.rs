@@ -14,6 +14,18 @@ pub fn memory() -> io::Result<Capacity> {
     ))
 }
 
+pub fn tree(_root: u32) -> io::Result<super::TreeUsage> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "process trees are not readable on this OS",
+    ))
+}
+
+/// No pressure reading on this OS (see `sys::pressure`).
+pub fn pressure() -> Option<f64> {
+    None
+}
+
 pub fn process(_pid: u32) -> Probe {
     Probe::Unknown
 }

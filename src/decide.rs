@@ -1,10 +1,12 @@
 //! The start decision: a pure function of the live records, a capacity
 //! reading and the clock.
 //!
-//! Rules (spec decisions 7, 11 and 12a, as slice 1 builds them):
+//! Rules (spec decisions 7, 11 and 12a); the guards of decision 12, which
+//! can hold a job this would start, are in [`crate::guard`]:
 //!
 //! - Memory free for new jobs is available memory minus what running jobs
-//!   have been promised and not yet grown into.
+//!   have been promised and not yet grown into (their expected memory less
+//!   their last measured memory).
 //! - Waiters are considered in arrival order. Each one that fits is admitted
 //!   in turn and its memory reserved; one that does not fit is passed over,
 //!   so a job that fits may start ahead of one that does not.
