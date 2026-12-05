@@ -207,35 +207,31 @@ impl Locked<'_> {
         Ok(alive)
     }
 
-    /// Whether orphaned job `seq`'s root process still runs. Inconclusive
-    /// checks count as running until `grace` has passed since the first of an
-    /// unbroken run of them, then as gone.
+    /// Whether orphaned job `seq`'s root process still runs, by
+    /// [`root_verdict`], keeping its marker of inconclusive checks.
     fn root_alive(&self, seq: u64, root: ProcId, grace: Duration) -> bool {
         let marker = self.store.unknown_path(seq);
-        match sys::liveness(root) {
-            Liveness::Alive => {
+        let liveness = sys::liveness(root);
+        let unknown_since = match liveness {
+            Liveness::Unknown => fs::read_to_string(&marker)
+                .ok()
+                .and_then(|text| text.trim().parse::<u64>().ok()),
+            _ => None,
+        };
+        let now = now_ms();
+        match root_verdict(liveness, unknown_since, now, grace) {
+            RootVerdict::Running => {
                 let _ = fs::remove_file(&marker);
                 true
             }
-            Liveness::Gone => false,
-            Liveness::Unknown => {
-                let now = now_ms();
-                let since = fs::read_to_string(&marker)
-                    .ok()
-                    .and_then(|text| text.trim().parse::<u64>().ok());
-                match since {
-                    Some(since) => {
-                        let grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
-                        now.saturating_sub(since) <= grace_ms
-                    }
-                    None => {
-                        // If this cannot be written, the next check tries
-                        // again; the job stays counted meanwhile.
-                        let _ = write_atomic(&marker, format!("{now}\n").as_bytes());
-                        true
-                    }
-                }
+            RootVerdict::FirstUnknown => {
+                // If this cannot be written, the next check tries again; the
+                // job stays counted meanwhile.
+                let _ = write_atomic(&marker, format!("{now}\n").as_bytes());
+                true
             }
+            RootVerdict::WithinGrace => true,
+            RootVerdict::Gone => false,
         }
     }
 
@@ -322,6 +318,45 @@ impl Locked<'_> {
         let _ = fs::remove_file(self.store.record_path(seq));
         drop(job);
         let _ = fs::remove_file(self.store.lock_path(seq));
+    }
+}
+
+/// What one check of an orphaned job's root process decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootVerdict {
+    /// It runs: count the job, and forget any run of inconclusive checks.
+    Running,
+    /// The first inconclusive check of a run: count the job, and note now as
+    /// the run's start.
+    FirstUnknown,
+    /// Inconclusive, within `grace` of the run's start: count the job.
+    WithinGrace,
+    /// Gone, or inconclusive for longer than `grace`: the job is over.
+    Gone,
+}
+
+/// The `unknown_root_grace_secs` rule: inconclusive checks of an orphaned
+/// job's root count as running until `grace` has passed since the first of
+/// an unbroken run of them (`unknown_since`, in ms since the Unix epoch),
+/// then as gone.
+pub fn root_verdict(
+    liveness: Liveness,
+    unknown_since: Option<u64>,
+    now_ms: u64,
+    grace: Duration,
+) -> RootVerdict {
+    match (liveness, unknown_since) {
+        (Liveness::Alive, _) => RootVerdict::Running,
+        (Liveness::Gone, _) => RootVerdict::Gone,
+        (Liveness::Unknown, None) => RootVerdict::FirstUnknown,
+        (Liveness::Unknown, Some(since)) => {
+            let grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+            if now_ms.saturating_sub(since) <= grace_ms {
+                RootVerdict::WithinGrace
+            } else {
+                RootVerdict::Gone
+            }
+        }
     }
 }
 
