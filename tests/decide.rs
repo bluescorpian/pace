@@ -1,6 +1,6 @@
-//! The start decision (spec slice 1's test seam): who starts, given a
-//! snapshot of records and a capacity reading; and the order waiting jobs
-//! start in (decisions 19 to 23, spec slice 3's done-check).
+//! The start decision, a pure function: who starts, given a snapshot of
+//! records and a capacity reading; and the order waiting jobs start in
+//! (decisions 19 to 23).
 
 use std::time::Duration;
 
@@ -49,7 +49,7 @@ fn cap(available: u64) -> Capacity {
     }
 }
 
-/// The spec's starting values: aging every 10 minutes, starvation after 30,
+/// The design's starting values: aging every 10 minutes, starvation after 30,
 /// a fast lane of jobs under a minute and 1 GiB.
 fn settings() -> Settings {
     Settings {

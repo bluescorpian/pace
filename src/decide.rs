@@ -1,7 +1,7 @@
 //! The start decision: a pure function of the live records, a memory and a
 //! CPU reading, the clock and the settings.
 //!
-//! Rules (spec decisions 7, 11, 12a, 16 and 22); the order waiters are taken in
+//! Rules (decisions 7, 11, 12a, 16 and 22); the order waiters are taken in
 //! (decisions 19 to 23) is [`crate::order`], and the guards of decision 12,
 //! which can hold a job this would start, are in [`crate::guard`]:
 //!

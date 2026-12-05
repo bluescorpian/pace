@@ -1,6 +1,6 @@
 //! pace: a machine-wide scheduler for heavy developer commands.
 //!
-//! The design is in `docs/design/spec.md`. The start decision is
+//! The design and its reasons are in `docs/design/README.md`. The start decision is
 //! [`decide::decide`], a pure function of the live records and a memory and
 //! CPU reading ([`cpu`]) that takes waiters in the order [`order`] gives, followed by
 //! [`guard::check`]; what a job is expected to need, how long it is expected

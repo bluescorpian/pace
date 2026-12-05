@@ -25,8 +25,8 @@ export type Pattern = readonly string[]
  * the command classes in docs/design/research/session-workload.md. Gate
  * scripts (`pnpm gate`, `pnpm check`, `gate.mjs`) are left out on purpose: a
  * gate that sequences steps would hold its worst step's memory for its whole
- * run, and project-a's gate still runs its own queue (spec, "Outside this
- * repository"). Watchers and dev servers never belong here (spec, Non-goals).
+ * run, and project-a's gate still runs its own queue (both in decision 4).
+ * Watchers and dev servers never belong here (docs/design/README.md, Non-goals).
  */
 export const DEFAULT_PATTERNS: readonly Pattern[] = [
   // unit tests
@@ -140,7 +140,7 @@ function basename(path: string): string {
   return path.slice(Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1)
 }
 
-/** A watcher runs until stopped and is never scheduled (spec, Non-goals). */
+/** A watcher runs until stopped and is never scheduled (design Non-goals). */
 function isWatch(word: string): boolean {
   return word === 'watch' || word.startsWith('--watch')
 }

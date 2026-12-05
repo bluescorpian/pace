@@ -966,7 +966,7 @@ mod cmd_shim {
     }
 }
 
-// Slice 2: measured memory, history, runtime limits. `PACE_PEAK` stands in
+// Measured memory, history, runtime limits. `PACE_PEAK` stands in
 // for every memory measurement, so nothing here uses real memory.
 
 /// A shell command that exits with the code in `$CODE`.

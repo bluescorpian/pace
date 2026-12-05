@@ -34,7 +34,7 @@ pub struct Settings {
     pub default_mem: ByteSize,
 
     /// How often a waiting job re-reads the queue and decides whether it may
-    /// start, in milliseconds. Starting value 1000: the spec accepts about a
+    /// start, in milliseconds. Starting value 1000: decision 5 accepts about a
     /// second of admission latency in exchange for having no daemon.
     pub poll_interval_ms: u64,
 
@@ -192,7 +192,7 @@ pub struct Settings {
     /// job starts while measured CPU use, counting jobs started in the last
     /// `cpu_settle_secs` at their typical size, is under `cpu_line_pct`.
     /// `off` leaves CPU out and admits by memory alone. Starting value
-    /// `reserve`: the spec ships it first, until the replay on Harry's
+    /// `reserve` (decision 16), until the replay on Harry's
     /// desktop (examples/replay.rs) shows him both and he sets the default.
     pub cpu_rule: CpuRule,
 

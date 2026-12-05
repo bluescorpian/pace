@@ -1,8 +1,8 @@
 # pace
 
 A machine-wide scheduler for heavy developer commands, one Rust binary.
-Design and its reasons: `docs/design/` (the spec retires when its last
-slice lands; `decisions.md` and `research/` stay).
+Design and its reasons, by decision number (code cites "decision N"):
+`docs/design/README.md`; the evidence it cites is in `docs/design/research/`.
 
 ## Done gate
 
@@ -20,7 +20,7 @@ OS-specific code is verified by pushing its branch and reading that run.
 `.github/workflows/release.yml` builds the archives on a `v*` tag, or on
 `workflow_dispatch` from any branch (artifacts only, no release). Its
 `install` job installs them with the README's Install steps and runs
-`scripts/release-smoke.py` (slice 1's done-check) on fresh runners: a
+`scripts/release-smoke.py` on fresh runners: a
 change to either the archive names or those steps changes both files.
 
 ## Durable facts
@@ -37,4 +37,4 @@ change to either the archive names or those steps changes both files.
   CI runs on each OS and which reports rather than asserts.
 - Load tests and benchmarks, the CPU-rule replay (`examples/replay.rs`)
   among them, run on Harry's desktop, never on the laptop he works on
-  (`docs/design/decisions.md`, fourth round).
+  (`docs/design/README.md`, decision 16).

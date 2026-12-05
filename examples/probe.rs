@@ -1,4 +1,4 @@
-//! Probes of OS behaviour the design rests on (spec, slices 1 and 2). Each prints
+//! Probes of OS behaviour the design rests on (decisions 6, 9 and 15). Each prints
 //! what it observed; none asserts, because the point is to learn what the OS
 //! does. CI runs them on Linux, macOS and Windows.
 //!
@@ -12,7 +12,7 @@
 //!                                known amounts of memory, and the run's totals
 //! probe stop-tree                whether stopping a job's tree (the runtime
 //!                                limit) ends it and spares the caller
-//! probe cpu                      the machine's CPU reading (slice 5), and
+//! probe cpu                      the machine's CPU reading (decision 16), and
 //!                                the priority a job and its child run at
 //! probe all PACE_BINARY          every probe above
 //! ```

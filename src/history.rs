@@ -3,7 +3,7 @@
 //! only by its user (command lines can carry secrets).
 //!
 //! The file belongs to one account. A second account sharing the state
-//! directory (spec, Risks: two accounts on one machine) cannot read it: each
+//! directory (docs/design/README.md, Risks) cannot read it: each
 //! of its runs is still queued, warns that history cannot be read or
 //! written, and is estimated as never seen. Privacy wins over sharing
 //! estimates here; one history file per account would let both keep theirs.

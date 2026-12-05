@@ -1,4 +1,4 @@
-// pace's Claude Code adapter (decisions 26, 27 and 29 of docs/design/spec.md).
+// pace's Claude Code adapter (decisions 26, 27 and 29 of docs/design/README.md).
 //
 // Claude Code approves every Bash call as the model typed it: the rules, the
 // prompt and auto mode's classifier, untouched by this mod, which keeps no

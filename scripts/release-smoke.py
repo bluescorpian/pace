@@ -1,4 +1,5 @@
-"""Slice 1's done-check against an installed pace: the first `pace` on PATH.
+"""Queueing, nesting, a killed wrapper's place and fail-open, checked against an
+installed pace: the first `pace` on PATH.
 
 The release workflow runs this on fresh runners, after installing pace from
 the built archives as the README's Install section says. It needs Python 3

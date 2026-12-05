@@ -1,7 +1,7 @@
-//! The replay harness (spec slice 5): runs a batch of real commands one at a
+//! The replay harness (decision 16): runs a batch of real commands one at a
 //! time, then all at once under each CPU rule, and prints the table Harry
 //! sets the `cpu_rule` default from. Load tests run on the desktop, never on
-//! the laptop he works on (docs/design/decisions.md, fourth round).
+//! the laptop he works on (decision 16, docs/design/README.md).
 //!
 //! ```text
 //! replay export [--history FILE] [--minutes 60] [--map FROM=TO]... [--out FILE]
@@ -575,8 +575,8 @@ fn check_version(pace: &Path) -> Result<(), String> {
 }
 
 /// Refuses to run anywhere but the machine `--host` names. Load tests run
-/// on the desktop, never on the laptop (docs/design/decisions.md, fourth
-/// round); naming the host makes a run on the wrong one fail instead.
+/// on the desktop, never on the laptop (decision 16 in
+/// docs/design/README.md); naming the host makes a run on the wrong one fail instead.
 fn check_host(given: Option<&str>) -> Result<(), String> {
     let Some(given) = given else {
         return Err(

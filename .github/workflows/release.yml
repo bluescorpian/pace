@@ -96,7 +96,7 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  # Slice 1's done-check on a fresh runner per target, against pace installed
+  # The smoke test on a fresh runner per target, against pace installed
   # from the archive by the README's Install steps (the download aside: the
   # archive comes from this run's artifacts). Nothing here builds pace.
   install:
@@ -167,7 +167,7 @@ jobs:
           pace --version
           pace status
 
-      - name: Slice 1's done-check
+      - name: Smoke test
         shell: bash
         run: python scripts/release-smoke.py
 
