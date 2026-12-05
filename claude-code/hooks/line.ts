@@ -160,9 +160,9 @@ const OPS = ['&>>', '&&', '||', '|&', '>>', '>|', '>&', '<&', '&>', '|', '&', ';
 
 /**
  * Splits a line into words (quotes removed) and operators, each with where
- * it starts. `undefined` for anything outside the simple shape: a newline, a
- * comment, a heredoc, command or process substitution, or an unterminated
- * quote.
+ * it starts. `undefined` for anything outside the simple shape: a newline or
+ * a backslash-newline, a comment, a heredoc, command or process substitution,
+ * `$'...'` or `$"..."` quoting, or an unterminated quote.
  */
 export function lex(line: string): Token[] | undefined {
   const tokens: Token[] = []
@@ -189,9 +189,12 @@ export function lex(line: string): Token[] | undefined {
       const d = line[i]!
       if (d === ' ' || d === '\t' || d === '\n' || d === '\r' || d === '`') break
       if (OPS.some(o => line.startsWith(o, i))) break
-      if (d === '$' && line[i + 1] === '(') return undefined
+      // `$(...)` is a substitution; `$'...'` and `$"..."` quote by rules
+      // this lexer does not read (ANSI-C escapes, locale translation).
+      if (d === '$' && (line[i + 1] === '(' || line[i + 1] === "'" || line[i + 1] === '"')) return undefined
       if (d === '\\') {
-        if (i + 1 >= line.length) return undefined
+        // A trailing backslash, or a backslash-newline (a line continuation).
+        if (i + 1 >= line.length || line[i + 1] === '\n' || line[i + 1] === '\r') return undefined
         text += line[i + 1]
         i += 2
       } else if (d === "'") {
@@ -206,6 +209,7 @@ export function lex(line: string): Token[] | undefined {
           const q = line[i]!
           if (q === '"') break
           if (q === '`' || (q === '$' && line[i + 1] === '(')) return undefined
+          if (q === '\\' && (line[i + 1] === '\n' || line[i + 1] === '\r')) return undefined
           if (q === '\\' && i + 1 < line.length) {
             text += line[i + 1]
             i += 2

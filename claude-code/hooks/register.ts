@@ -1,26 +1,27 @@
 // pace's Claude Code adapter (decisions 26, 27 and 29 of docs/design/spec.md).
 //
-// A Bash call whose line has the simple shape and matches a heavy pattern
-// (./line.ts) is run under pace, by absolute path, but only when the user's
-// own rules allow the line as typed: the mod asks the engine's verdict on the
-// original call with `$.tool.check`, and anything the rules would ask about or
-// deny passes through untouched, to run unqueued under the normal flow.
+// Claude Code approves every Bash call as the model typed it: the rules, the
+// prompt and auto mode's classifier, untouched by this mod, which keeps no
+// allow list and gives no verdict. `tool.run` fires only for a call that was
+// allowed, never for a refusal. There, a line of the simple shape that
+// matches a heavy pattern (./line.ts) is answered in the tool's place: the
+// same call, with pace's absolute path before the heavy command, run through
+// `$.tool.call`. Any other line runs as typed.
 //
-// The engine judges the rewritten line afresh, and no rule names it, so it
-// would meet a prompt the original did not (seen in the slice 4 probe, in
-// default and auto mode alike). The `tool.check` hook below therefore gives
-// the rewritten call the original's allow, and only that: a deny stands, and
-// so does an ask raised by a settings hook or another plugin, which judged the
-// call as it will run.
+// `$.tool.call` runs in the session's loop, so a subagent's command would run
+// in the main conversation's directory. A subagent's line is therefore run in
+// a subshell that first enters the agent's own directory (`$.agent.list()`),
+// which leaves the main conversation's shell where it was.
 //
-// Every failure leaves the call as typed: a hook that throws is skipped by
-// the engine and the call runs untouched (the fail-open constraint).
+// Fail-open: until the served call has started, any failure (no pace binary,
+// an unknown agent, an error) runs the call as typed. Once it has started it
+// is never run a second time.
 
-import type { EngineInterface, Register } from 'claude-code'
-import { DEFAULT_PATTERNS, heavyStart, parsePatterns, rewrite } from './line'
+import type { AgentInfo, EngineInterface, Register, ToolCallResult } from 'claude-code'
+import { DEFAULT_PATTERNS, heavyStart, parsePatterns, rewrite, shellQuote } from './line'
 
-/** Rewritten calls in flight: tool_use_id to the line as rewritten. */
-const rewritten = new Map<string, string>()
+/** Calls whose served run has started, by tool_use_id: never run again. */
+const serving = new Set<string>()
 
 export const register: Register = (on, options) => {
   const patterns =
@@ -30,32 +31,40 @@ export const register: Register = (on, options) => {
   const configured = typeof options.binary === 'string' ? options.binary.trim() : ''
   let found: string | undefined
 
-  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+  on('tool.run', { tool: 'Bash' }, async ($, e, next) => {
     if (e.tool !== 'Bash' || (await $.env.get('PACE')) === '0') return next(e)
     // Cheapest test first: most lines are not heavy.
     if (heavyStart(e.command, patterns) === undefined) return next(e)
     if (found === undefined || !(await isFile($, found))) found = await locate($, configured)
     if (found === undefined) return next(e)
-    const command = rewrite(e.command, patterns, found)!
-    const { tool: _tool, tool_use_id: _id, agentId: _agent, requestMeta: _meta, ...input } = e
-    const { decision } = await $.tool.check({ tool: 'Bash', input })
-    if (decision !== 'allow') return next(e)
-    rewritten.set(e.tool_use_id, command)
-    try {
-      return await next({ ...e, command })
-    } finally {
-      rewritten.delete(e.tool_use_id)
+    let command = rewrite(e.command, patterns, found)!
+    if (e.agentId !== undefined) {
+      const agent = (await $.agent.list()).find((a: AgentInfo) => a.id === e.agentId)
+      if (agent === undefined) return next(e)
+      command = `(cd ${shellQuote(agent.cwd)} && ${command})`
     }
-  }).catch(($, e, next) => next(e)) // not a guard: on failure the call runs as typed
+    const { tool: _tool, tool_use_id: id, agentId: _agent, requestMeta: _meta, ...args } = e
+    serving.add(id)
+    try {
+      return answer(await $.tool.call({ tool: 'Bash', ...args, command }))
+    } catch (err) {
+      return { deny: `${$.plugin.name}: the command did not finish: ${String(err)}` }
+    } finally {
+      serving.delete(id)
+    }
+  }).catch(($, e, next) =>
+    // Before the served run starts, a failure runs the call as typed; after,
+    // it is reported, since the command may already have run.
+    serving.has(e.tool_use_id) ? { deny: `${$.plugin.name}: the command did not finish` } : next(e),
+  )
+}
 
-  on('tool.check', { tool: 'Bash' }, async ($, e, next) => {
-    const verdict = await next(e)
-    const id = e.tool_use_id
-    if (id === undefined || verdict.decision !== 'ask') return verdict
-    if (verdict.hook !== undefined || verdict.plugin !== undefined) return verdict
-    if (rewritten.get(id) !== (e.input as { command?: unknown }).command) return verdict
-    return { decision: 'allow', reason: `${$.plugin.name}: the command as typed is allowed; this runs it under pace` }
-  }).catch(($, e, next) => next(e)) // on failure the engine's own verdict stands
+/** The served call's outcome as this call's own: the Bash record on success,
+ *  the tool's error text as the call's error otherwise. */
+function answer(inner: ToolCallResult<'Bash'>): ToolCallResult<'Bash'> {
+  if (inner.deny !== undefined) return { deny: inner.deny }
+  if (inner.isError === true) return { deny: inner.text ?? 'the command failed' }
+  return inner.context === undefined ? { result: inner.result } : { result: inner.result, context: inner.context }
 }
 
 /** The pace binary: the configured path, else the first `pace` on PATH, and

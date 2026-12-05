@@ -1,7 +1,7 @@
 {
   "name": "pace",
   "version": "0.1.0",
-  "description": "Runs heavy Bash commands (tests, typechecks, builds) under pace, the machine-wide scheduler, when your rules allow them as typed.",
+  "description": "Runs heavy Bash commands (tests, typechecks, builds) under pace, the machine-wide scheduler, once Claude Code has allowed them as typed.",
   "license": "UNLICENSED",
   "userConfig": {
     "patterns": {

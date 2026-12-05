@@ -7,28 +7,36 @@ machine queue for memory instead of starting all at once.
 
 ## What it does
 
-For each Bash call, from the main agent, a subagent or in the background:
+Claude Code first approves each Bash call as the agent typed it, exactly
+as it would without the mod: your permission rules, a prompt to you, or
+auto mode's classifier. The mod keeps no allow list and gives no verdict.
+It acts only once a call has been allowed:
 
-1. If the line has a simple shape and matches a heavy pattern, it is a
-   candidate. The shape is one command, optionally after a leading
-   `cd DIR &&` and a `timeout`, optionally followed by redirections and
-   pipes, as in `cd web && timeout 600 pnpm test 2>&1 | tail -50`. Any other
-   line is left alone: `a && b`, `a; b`, `CI=1 pnpm test`, `$(...)`,
-   heredocs, subshells, `bash -c '...'`, `nix develop -c ...`, and anything
-   with `--watch`. The rules are in [`hooks/line.ts`](hooks/line.ts).
-2. The mod asks Claude Code how your permission rules judge the line **as
-   typed**. Only a line they allow outright is rewritten. A line they would
-   ask about or deny is passed on untouched and runs unqueued, under the
-   normal flow.
-3. The allowed line runs with pace's absolute path in front of the heavy
+1. If the line has a simple shape and matches a heavy pattern, it runs
+   under pace instead, with pace's absolute path in front of the heavy
    command, after any `cd` and `timeout`:
    `cd web && timeout 600 /home/you/.cargo/bin/pace pnpm test 2>&1 | tail -50`.
-   Claude Code would judge that new line afresh and prompt for it, so the mod
-   gives it the original's allow. A deny rule that matches the new line still
-   denies it, and an ask raised by a settings hook or another mod still asks.
+   The shape is one command, optionally after a leading `cd DIR &&` and a
+   `timeout`, optionally followed by redirections and pipes. Any other line
+   runs as typed: `a && b`, `a; b`, `CI=1 pnpm test`, `$(...)`, heredocs,
+   subshells, `bash -c '...'`, `nix develop -c ...`, and anything with
+   `--watch`. The rules are in [`hooks/line.ts`](hooks/line.ts).
+2. A command that is denied, or that you are asked about and decline, never
+   reaches the mod, so it is never wrapped. Nothing needs adding to your
+   rules for the mod to work.
+3. A subagent's command runs in that subagent's own directory (its
+   worktree, under `isolation: "worktree"`), as it would without the mod.
+4. The line with pace in it is run by the mod and judged by nobody a
+   second time. Your settings' PreToolUse hooks, if you have any, see it
+   with pace's path in front.
 
-A queued command prints `pace:` lines on stderr telling the agent it is
-waiting and must not be run again.
+This holds for the main agent, subagents and background commands. A queued
+command prints `pace:` lines on stderr telling the agent it is waiting and
+must not be run again. The agent may see pace's path in a background
+command's notice; that is the mod, not something to undo.
+
+If pace cannot be found, or anything in the mod fails before the command
+starts, the command runs as typed, unqueued.
 
 ## Install
 
@@ -47,29 +55,6 @@ waiting and must not be run again.
    ```json
    { "env": { "CLAUDE_CODE_PLUGIN_DIRS": "/path/to/pace/claude-code" } }
    ```
-
-3. Allow the heavy commands you want scheduled, in your permission rules.
-   The mod wraps only what your rules allow outright, so with no allow rule
-   for a command, nothing of it is wrapped. That includes auto mode, where
-   an unruled command goes to the classifier and so is never "allowed"
-   ahead of time. For example, in `~/.claude/settings.json`:
-
-   ```json
-   { "permissions": { "allow": ["Bash(pnpm test:*)", "Bash(pnpm exec vitest:*)", "Bash(cargo test:*)"] } }
-   ```
-
-   In auto mode, Claude Code keeps narrow rules like these but sets broad
-   ones aside (its permission-modes docs list them: blanket `Bash(*)`,
-   wildcarded interpreters, a wrapper followed only by a wildcard such as
-   `Bash(npx *)`, package-manager run commands). A command an allow rule
-   covers also skips the auto-mode classifier's review. That is the trade
-   this design makes: your rules, not a guess, decide what pace may wrap.
-
-   Auto mode judges every part of a line, and sends even read-only commands
-   to its classifier, so `cd web && pnpm test` or `pnpm test 2>&1 | tail -50`
-   counts as allowed only if `cd` and `tail` are allowed too. To have such
-   lines wrapped in auto mode, also allow the helpers your agents put around
-   heavy commands, e.g. `Bash(cd:*)`, `Bash(tail:*)`, `Bash(head:*)`.
 
 ## Sandbox
 
