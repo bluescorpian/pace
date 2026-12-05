@@ -789,9 +789,25 @@ mod cmd_shim {
             ("present", path_with(&built_pace_dir())),
         ] {
             let count = work.join(format!("{name}.runs"));
-            let mut args = vec![node, echo];
-            args.extend(AWKWARD);
-            let out = run(step(&shim, path, &dir, &args).env("RUNS_FILE", &count));
+            // Launched as a user or gate script would, through cmd with
+            // the line given verbatim. Rust's std quoting for a .cmd target
+            // (`%` as `%%cd:~,%`) relies on cmd re-expanding the line, which
+            // nothing a user types does; testing through it would pin std's
+            // escaping, not the shim. At the prompt `%PATH%` expands before
+            // anything runs, so it is typed `^%PATH^%` to reach the shim.
+            let line = format!(
+                "\"\"{}\" \"{node}\" \"{echo}\" \"two words\" 100% ^%PATH^% bang! \"say \\\"hi\\\"\" (x)\"",
+                shim.display()
+            );
+            let mut cmd = Command::new("cmd");
+            std::os::windows::process::CommandExt::raw_arg(cmd.args(["/d", "/s", "/c"]), line);
+            cmd.env("PATH", path)
+                .env("PACE_DIR", &dir)
+                .env("PACE_CAPACITY", "8G/16G")
+                .env_remove("PACE_JOB")
+                .env_remove("PACE")
+                .env("RUNS_FILE", &count);
+            let out = run(&mut cmd);
             assert_eq!(out.status.code(), Some(3), "{name}: {}", text(&out.stderr));
             assert_eq!(text(&out.stdout).trim_end(), json(&AWKWARD), "{name}");
             assert_eq!(runs(&count), 1, "{name}: step ran other than once");
