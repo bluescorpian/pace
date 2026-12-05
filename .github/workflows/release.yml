@@ -13,8 +13,28 @@ permissions:
   contents: read
 
 jobs:
+  # On a tag, the tag must name the version Cargo.toml and the mod's manifest
+  # carry; checked first, so a wrong tag stops before anything builds. It
+  # runs, and passes, without a tag too: a skipped job would skip the rest.
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - if: github.ref_type == 'tag'
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - if: github.ref_type == 'tag'
+        name: Versions match the tag
+        run: |
+          want="${GITHUB_REF_NAME#v}"
+          cargo=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          plugin=$(jq -r .version claude-code/.claude-plugin/plugin.json)
+          echo "tag $want, Cargo.toml $cargo, plugin.json $plugin"
+          [ "$cargo" = "$want" ] && [ "$plugin" = "$want" ]
+
   build:
     name: build ${{ matrix.target }}
+    needs: version
     strategy:
       fail-fast: false
       # Each target builds natively on its own runner, which the install job
@@ -158,18 +178,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    # No checkout: this job holds a write token and needs only the archives.
     steps:
-      - uses: actions/checkout@v7
-
-      # The tag names the version that Cargo.toml and the mod's manifest carry.
-      - name: Versions match the tag
-        run: |
-          want="${GITHUB_REF_NAME#v}"
-          cargo=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          plugin=$(jq -r .version claude-code/.claude-plugin/plugin.json)
-          echo "tag $want, Cargo.toml $cargo, plugin.json $plugin"
-          [ "$cargo" = "$want" ] && [ "$plugin" = "$want" ]
-
       - uses: actions/download-artifact@v8
         with:
           path: dist

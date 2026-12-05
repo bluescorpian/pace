@@ -89,7 +89,7 @@ Memory a command needs is learned from its recorded runs. For one pace
 cannot measure (its work runs in a container or another service), say it
 with `--mem`. A command that runs far longer than its longest recorded
 success is stopped with exit status 124; one never seen before gets a
-generous ceiling (`limit_ceiling_secs`, three hours). Give a legitimately
+generous ceiling (`limit_ceiling_secs`). Give a legitimately
 longer run `--timeout` or `PACE_TIMEOUT`.
 
 ## Repo shims
@@ -136,11 +136,10 @@ with its default and the reason for it, in
 about and ignored.
 
 **Two accounts on one machine** schedule separately, each blind to the
-other's memory use, unless both point `PACE_DIR` at one directory. On
-Linux and macOS that directory must be writable by both, and so must the
-files pace creates in it, but pace creates its directories readable only
-by their owner. So make them beforehand, owned by a group both accounts
-are in:
+other's memory use, unless both point `PACE_DIR` at one directory. That
+directory must be writable by both, and so must the files pace creates in
+it, but pace creates its directories readable only by their owner. So make
+them beforehand, owned by a group both accounts are in. On Linux:
 
 ```sh
 sudo groupadd pace && sudo usermod -aG pace alice && sudo usermod -aG pace bob
@@ -149,7 +148,9 @@ sudo chgrp -R pace /var/lib/pace && sudo chmod -R 2770 /var/lib/pace
 ```
 
 Both accounts then set `PACE_DIR=/var/lib/pace` and run pace with
-`umask 002`, so that each new file in it stays group-writable. The run
+`umask 002`, so that each new file in it stays group-writable. Other
+systems need the same shape (a shared group, directories at mode 2770)
+made with their own tools. The run
 history stays private to the account that wrote it first: the other
 account's commands are still queued, but each warns that history cannot
 be read and is estimated as never seen.
