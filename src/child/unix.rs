@@ -32,12 +32,32 @@ fn deliver(signal: i32) {
     let target = TARGET.load(Ordering::SeqCst);
     if target == 0 {
         PENDING.store(signal, Ordering::SeqCst);
+        // `spawn` may have set the target since it was read above; then it
+        // may also have looked for a pending signal already.
+        forward_pending();
     } else if target < 0 || signal == SIGTERM {
         // SAFETY: kill has no memory-safety preconditions.
         unsafe { libc::kill(target, signal) };
     }
     // Otherwise the child shares the terminal's foreground group and the
     // terminal sent it the same signal already.
+}
+
+/// Sends a signal that arrived while no child ran to the child, if there is
+/// one now. Whatever the signal, it goes to the child (its group, if it leads
+/// one) directly: in a terminal's foreground the terminal's Ctrl-C reached
+/// only the wrapper, since the child did not exist yet. `PENDING` is taken
+/// with a swap, so `spawn` and the signal thread never both send it.
+fn forward_pending() {
+    let target = TARGET.load(Ordering::SeqCst);
+    if target == 0 {
+        return;
+    }
+    let signal = PENDING.swap(0, Ordering::SeqCst);
+    if signal != 0 {
+        // SAFETY: kill has no memory-safety preconditions.
+        unsafe { libc::kill(target, signal) };
+    }
 }
 
 pub fn pending_signal() -> Option<i32> {
@@ -63,9 +83,7 @@ pub fn spawn(mut cmd: Command) -> io::Result<(Child, JobState)> {
     let pid = i32::try_from(child.id()).map_err(io::Error::other)?;
     TARGET.store(if own_group { -pid } else { pid }, Ordering::SeqCst);
     // A signal that arrived between the caller's last check and now.
-    if let Some(signal) = Some(PENDING.swap(0, Ordering::SeqCst)).filter(|&s| s != 0) {
-        deliver(signal);
-    }
+    forward_pending();
     Ok((child, JobState))
 }
 
