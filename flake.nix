@@ -38,6 +38,7 @@
           packages = [
             (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml)
             pkgs.actionlint
+            pkgs.shellcheck
           ];
         };
       });

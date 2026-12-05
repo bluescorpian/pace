@@ -7,8 +7,13 @@ import { spawnSync } from "node:child_process";
 let paceInstalled;
 export function withPace(command, args = []) {
   if (process.env.PACE === "0") return [command, args];
-  paceInstalled ??= /^pace /.test(
-    spawnSync("pace", ["--version"], { encoding: "utf8" }).stdout ?? "",
-  );
+  if (paceInstalled === undefined) {
+    const version = spawnSync("pace", ["--version"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 5000,
+    });
+    paceInstalled = version.status === 0 && /^pace /.test(version.stdout ?? "");
+  }
   return paceInstalled ? ["pace", ["--", command, ...args]] : [command, args];
 }

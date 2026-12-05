@@ -8,7 +8,7 @@ if [ $# -eq 0 ]; then
     exit 2
 fi
 if [ "${PACE:-}" != 0 ]; then
-    case $(pace --version 2>/dev/null) in
+    case $(pace --version </dev/null 2>/dev/null) in
         "pace "*) exec pace -- "$@" ;;
     esac
 fi

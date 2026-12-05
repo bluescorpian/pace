@@ -141,10 +141,20 @@ pub fn parse(args: Vec<OsString>) -> Result<Opts, String> {
     Ok(Opts::Write { form, path, force })
 }
 
-pub fn init(opts: Opts) -> ExitCode {
-    let Opts::Write { form, path, force } = opts else {
-        print!("{USAGE}");
-        return ExitCode::SUCCESS;
+/// Runs `pace init` as parsed by [`parse`]; a usage error points at this
+/// subcommand's own help.
+pub fn init(parsed: Result<Opts, String>) -> ExitCode {
+    let (form, path, force) = match parsed {
+        Ok(Opts::Write { form, path, force }) => (form, path, force),
+        Ok(Opts::Help) => {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => {
+            msg::say(err);
+            msg::say("run `pace init --help` for usage");
+            return ExitCode::from(2);
+        }
     };
     let text = form.text();
     let Some(path) = path else {
@@ -184,20 +194,38 @@ pub fn init(opts: Opts) -> ExitCode {
 }
 
 /// Writes `text` to `path`, failing with `AlreadyExists` unless `force`.
+/// A failed write leaves no partial file behind. With `force` the new file is
+/// written beside `path` and renamed over it, so an existing file is either
+/// kept whole or replaced whole, and a symlink at `path` is replaced rather
+/// than its target overwritten.
 fn write(path: &Path, text: &str, form: Form, force: bool) -> io::Result<()> {
-    let mut options = OpenOptions::new();
-    options.write(true);
-    if force {
-        options.create(true).truncate(true);
-    } else {
-        options.create_new(true);
+    if !force {
+        return write_new(path, text, form);
     }
-    let mut file = options.open(path)?;
-    file.write_all(text.as_bytes())?;
-    if form == Form::Sh {
-        make_executable(&file)?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    write_new(&temp, text, form)?;
+    std::fs::rename(&temp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })
+}
+
+/// Creates `path`, which must not exist, holding `text`; removes it again if
+/// writing fails.
+fn write_new(path: &Path, text: &str, form: Form) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let written = file.write_all(text.as_bytes()).and_then(|()| {
+        if form == Form::Sh {
+            make_executable(&file)
+        } else {
+            Ok(())
+        }
+    });
+    if written.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
     }
-    Ok(())
+    written
 }
 
 #[cfg(unix)]

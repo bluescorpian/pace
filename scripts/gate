@@ -1,7 +1,8 @@
 #!/bin/sh
 # The done gate: formatting, lints (warnings denied) for this host and,
 # without linking, for the other CI operating systems, then the tests and
-# the CI workflow's lint. Run it in the dev shell: nix develop -c scripts/gate
+# the lints of the CI workflow and the shell shim. Run it in the dev shell:
+# nix develop -c scripts/gate
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -14,3 +15,4 @@ for target in x86_64-pc-windows-msvc aarch64-apple-darwin; do
 done
 cargo test --locked
 actionlint
+shellcheck src/shim/pace.sh

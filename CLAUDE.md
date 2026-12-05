@@ -8,10 +8,11 @@ slice lands; `decisions.md` and `research/` stay).
 
 `nix develop -c scripts/gate`: fmt check, clippy with warnings denied for
 this host and, check-only, for `x86_64-pc-windows-msvc` and
-`aarch64-apple-darwin`, the tests, and actionlint. The toolchain and its
-cross targets are pinned in `rust-toolchain.toml`, which both the flake and
-CI's rustup read. CI (`.github/workflows/ci.yml`) runs on Linux, macOS and
-Windows; the repo has no remote yet, so CI has never run.
+`aarch64-apple-darwin`, the tests, actionlint, and shellcheck on the
+shell shim. The toolchain and its cross targets are pinned in
+`rust-toolchain.toml`, which both the flake and CI's rustup read. CI
+(`.github/workflows/ci.yml`) runs on Linux, macOS and Windows; the repo
+has no remote yet, so CI has never run.
 
 ## Durable facts
 

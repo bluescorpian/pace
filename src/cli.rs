@@ -71,7 +71,7 @@ const VALUE_FLAGS: [&str; 4] = ["--mem", "--name", "--priority", "--timeout"];
 enum Invocation {
     Run(RunOpts),
     Status,
-    Init(init::Opts),
+    Init(Result<init::Opts, String>),
     Help,
     Version,
 }
@@ -130,7 +130,7 @@ fn parse(args: Vec<OsString>, warnings: &mut Vec<String>) -> Result<Invocation, 
                 };
             }
             if text == "init" {
-                return init::parse(args.collect()).map(Invocation::Init);
+                return Ok(Invocation::Init(init::parse(args.collect())));
             }
             if RESERVED.contains(&text) {
                 return Err(format!(
