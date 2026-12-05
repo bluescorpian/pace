@@ -1,10 +1,25 @@
 //! Command-line parsing and dispatch.
 //!
 //! The tool is a bare prefix (decision 3): its own flags come first, then
-//! the command. The first argument that is not one of the tool's flags
-//! starts the command, and `--` ends the flags explicitly. A subcommand name
-//! as the first argument means the subcommand; `pace -- status` runs a
-//! command called `status`.
+//! the command. The first argument that does not start with `-` starts the
+//! command, and `--` ends the flags explicitly. A subcommand name as the
+//! first argument means the subcommand; `pace -- status` runs a command
+//! called `status`.
+//!
+//! Pace never refuses to run a command over its own flags (the fail-open
+//! constraint): a shim or adapter written for a newer version must still run
+//! its command under an older one. So a flag this version cannot use is
+//! warned about and ignored, and the command runs. That only works if an
+//! older copy can tell where an unknown flag ends, hence the rule for adding
+//! flags:
+//!
+//! - A flag that takes a separate value (`--name VALUE`) must be listed in
+//!   [`VALUE_FLAGS`] in every version from this one on. The flags later
+//!   slices of the spec plan are listed already.
+//! - Any other new flag takes no value, or takes it only as `--flag=VALUE`.
+//!
+//! An unknown flag is then read as taking no value, `--flag=VALUE` as one
+//! argument. Only an invocation with no command at all is a usage error.
 
 use std::ffi::OsString;
 use std::process::ExitCode;
@@ -26,6 +41,9 @@ Options:
   -h, --help     show this help
   -V, --version  show the version
 
+An option this version does not know, or a bad value for one, is ignored
+with a warning; the command still runs.
+
 Commands:
   status         list running and waiting jobs
 
@@ -38,6 +56,13 @@ Environment:
 /// command of the same name, so that adding them changes nothing.
 const RESERVED: [&str; 4] = ["why", "history", "bump", "init"];
 
+/// Flags that take a separate value: `--mem` and those later slices add
+/// (`--name`, decision 13; `--priority`, decision 19; `--timeout`, decision
+/// 24). A version that does not use one still skips its value, so that the
+/// value is not mistaken for the command. See the module docs before adding
+/// a flag.
+const VALUE_FLAGS: [&str; 4] = ["--mem", "--name", "--priority", "--timeout"];
+
 enum Invocation {
     Run(RunOpts),
     Status,
@@ -47,7 +72,12 @@ enum Invocation {
 
 pub fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    match parse(args) {
+    let mut warnings = vec![];
+    let parsed = parse(args, &mut warnings);
+    for warning in warnings {
+        msg::warn(warning);
+    }
+    match parsed {
         Ok(Invocation::Run(opts)) => run::run(opts),
         Ok(Invocation::Status) => match status::status() {
             Ok(()) => ExitCode::SUCCESS,
@@ -72,7 +102,9 @@ pub fn main() -> ExitCode {
     }
 }
 
-fn parse(args: Vec<OsString>) -> Result<Invocation, String> {
+/// Parses the arguments. Problems with the tool's own flags never stop the
+/// command: they come back in `warnings` and the flag is ignored.
+fn parse(args: Vec<OsString>, warnings: &mut Vec<String>) -> Result<Invocation, String> {
     let mut args = args.into_iter();
     let mut mem = None;
     let mut first = true;
@@ -99,24 +131,41 @@ fn parse(args: Vec<OsString>) -> Result<Invocation, String> {
             "--" => return command(args.collect(), mem),
             "-h" | "--help" => return Ok(Invocation::Help),
             "-V" | "--version" => return Ok(Invocation::Version),
-            "--mem" => {
-                let value = args.next().ok_or("--mem needs a size, e.g. --mem 6G")?;
-                mem =
-                    Some(size::parse(&value.to_string_lossy()).map_err(|e| format!("--mem: {e}"))?);
+            _ if VALUE_FLAGS.contains(&text) => {
+                let Some(value) = args.next() else {
+                    return Err(format!("{text} needs a value, and no command was given"));
+                };
+                flag(text, &value.to_string_lossy(), &mut mem, warnings);
             }
-            _ if text.starts_with("--mem=") => {
-                mem =
-                    Some(size::parse(&text["--mem=".len()..]).map_err(|e| format!("--mem: {e}"))?);
+            _ if text.starts_with("--") && text.contains('=') => {
+                let (name, value) = text.split_once('=').unwrap_or((text, ""));
+                flag(name, value, &mut mem, warnings);
             }
-            _ if text.starts_with('-') && text.len() > 1 => {
-                return Err(format!(
-                    "unknown option `{text}`; put `--` before a command that starts with `-`"
-                ));
-            }
+            _ if text.starts_with('-') && text.len() > 1 => warnings.push(format!(
+                "unknown option `{text}` ignored; put `--` before a command that starts with `-`"
+            )),
+            // A flag that is not valid Unicode cannot be one of the tool's.
+            _ if arg.as_encoded_bytes().first() == Some(&b'-') && arg.len() > 1 => warnings.push(
+                format!("unknown option `{}` ignored", arg.to_string_lossy()),
+            ),
             _ => return command(std::iter::once(arg).chain(args).collect(), mem),
         }
     }
     Err("no command given".into())
+}
+
+/// Applies flag `name` with `value`, or warns that it is ignored.
+fn flag(name: &str, value: &str, mem: &mut Option<u64>, warnings: &mut Vec<String>) {
+    match name {
+        "--mem" => match size::parse(value) {
+            Ok(bytes) => *mem = Some(bytes),
+            Err(err) => warnings.push(format!("--mem ignored: {err}")),
+        },
+        _ if VALUE_FLAGS.contains(&name) => {
+            warnings.push(format!("{name} is not in this version of pace; ignored"))
+        }
+        _ => warnings.push(format!("unknown option `{name}` ignored")),
+    }
 }
 
 fn command(command: Vec<OsString>, mem: Option<u64>) -> Result<Invocation, String> {
