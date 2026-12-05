@@ -210,6 +210,14 @@ pub fn describe_mem(mem: &MemEstimate, settings: &Settings) -> String {
 /// counts as under the CPU rule, on a machine of `cores` cores.
 pub fn describe_cores(estimate: Option<&CoresEstimate>, cores: u32, settings: &Settings) -> String {
     let typical = match estimate {
+        Some(c) if c.held.is_some() => format!(
+            "{:.1}: of {} recent run{} {}, some used nearly all the cores they were told, \
+             so it may need more",
+            c.cores,
+            c.runs,
+            if c.runs == 1 { "" } else { "s" },
+            c.tier.describe()
+        ),
         Some(c) => format!(
             "{:.1}, the mean of {} recent run{} {}",
             c.cores,
@@ -410,8 +418,11 @@ impl Queue<'_> {
         // cannot see its mark looks for the root among its ancestors, and
         // must find it there. If this write fails or never happens, the job
         // is still counted while its wrapper lives.
+        let told = self.told_cores(&record, reading);
         let setup = child::Setup {
-            env: self.job_env(&record, reading),
+            env: told.map_or_else(Vec::new, |n| {
+                cpu::job_env(n, |name| std::env::var_os(name).is_some())
+            }),
             nice: self.settings.nice(),
         };
         let running = match child::spawn(&self.opts.command, job.seq(), &setup) {
@@ -453,6 +464,7 @@ impl Queue<'_> {
             peak_mem: measured.peak_mem,
             mean_cores: measured.mean_cores,
             peak_cores: measured.peak_cores,
+            told_cores: told,
             exit_code,
             signal,
             timed_out: Some(supervised.timed_out),
@@ -490,16 +502,13 @@ impl Queue<'_> {
         }
     }
 
-    /// What the job is told about its cores (decision 17): under the reserve
-    /// rule, its booking in `PACE_CORES` and the tool variables the caller
-    /// has not set; nothing under the other rules, or when the machine's
+    /// The cores the job is told it may use (decision 17), in `PACE_CORES`
+    /// and the tool variables the caller has not set: under the reserve
+    /// rule, its booking; None under the other rules, or when the machine's
     /// cores are unknown.
-    fn job_env(&self, record: &Record, reading: cpu::Reading) -> Vec<(OsString, OsString)> {
-        if self.settings.cpu_rule != CpuRule::Reserve || reading.cores == 0 {
-            return vec![];
-        }
-        let booking = cpu::booking(record.typical_cores, reading.cores);
-        cpu::job_env(booking, |name| std::env::var_os(name).is_some())
+    fn told_cores(&self, record: &Record, reading: cpu::Reading) -> Option<u32> {
+        (self.settings.cpu_rule == CpuRule::Reserve && reading.cores > 0)
+            .then(|| cpu::booking(record.typical_cores, reading.cores))
     }
 
     /// Waits for the job while sampling its tree beside it, keeping the

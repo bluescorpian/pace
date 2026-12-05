@@ -46,6 +46,7 @@ fn run(id: &Identity, secs: u64, exit: i32, peak: u64) -> Run {
         signal: None,
         timed_out: None,
         expected_mem: None,
+        told_cores: None,
     }
 }
 

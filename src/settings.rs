@@ -191,10 +191,24 @@ pub struct Settings {
     /// starts only if its booking fits beside the others'. Under `live` a
     /// job starts while measured CPU use, counting jobs started in the last
     /// `cpu_settle_secs` at their typical size, is under `cpu_line_pct`.
-    /// `off` leaves CPU out and admits by memory alone. Starting value
+    /// A run that used nearly all the cores it was told sets a floor
+    /// instead (`cpu_capped_pct`). `off` leaves CPU out and admits by memory
+    /// alone. Starting value
     /// `reserve`: the spec ships it first, until the replay on Harry's
     /// desktop (examples/replay.rs) shows him both and he sets the default.
     pub cpu_rule: CpuRule,
+
+    /// Under the reserve rule, the share of the cores a job was told, in
+    /// percent, at or above which a run's mean use counts as held by that
+    /// cap rather than as what the job needs (see
+    /// `estimate::typical_cores`). A job told N cores cannot use more, so
+    /// without this a booking could only hold or fall, and one run slowed by
+    /// load from outside the queue would lower it for good. Starting value
+    /// 80: a build held by its cap still spends time in serial steps
+    /// (resolving, linking) that keep its mean under N, while a job using
+    /// less than four fifths of what it was given was plainly not short of
+    /// cores. Erring low only keeps a booking up for `history_runs` runs.
+    pub cpu_capped_pct: f64,
 
     /// Under the live rule, the line measured CPU use must be under for a
     /// job to start, in percent of the machine's cores. Starting value 80:
@@ -260,6 +274,7 @@ impl Default for Settings {
             fast_lane_mem: ByteSize(1 << 30),
             priority: vec![],
             cpu_rule: CpuRule::Reserve,
+            cpu_capped_pct: 80.0,
             cpu_line_pct: 80.0,
             cpu_settle_secs: 10,
             cpu_window_ms: 250,

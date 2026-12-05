@@ -6,11 +6,12 @@
 //! reading it works from is [`read`], which `PACE_CPU` replaces for tests.
 //!
 //! - *Reserve*: each job books its typical cores (the mean its recent runs
-//!   used), rounded up, at least one and at most every core; a job never
-//!   seen books every core. A waiter starts only if its booking fits in
-//!   the cores the running jobs have not booked. Each job is told its
-//!   booking in `PACE_CORES` and in the tool variables of
-//!   [`TOOL_VARIABLES`].
+//!   used, a run held by the cores it was told only setting a floor: see
+//!   [`crate::estimate::typical_cores`]), rounded up, at least one and at
+//!   most every core; a job never seen books every core. A waiter starts
+//!   only if its booking fits in the cores the running jobs have not
+//!   booked. Each job is told its booking in `PACE_CORES` and in the tool
+//!   variables of [`TOOL_VARIABLES`].
 //! - *Live*: a waiter starts while the machine's measured CPU use, plus the
 //!   typical cores of each job started in the last `cpu_settle_secs` (whose
 //!   use the reading does not show yet), is under `cpu_line_pct` of the

@@ -66,30 +66,63 @@ pub fn expected_mem(
     }
 }
 
-/// A job's typical cores: the mean of the cores each of `runs` recent runs
-/// found in `tier` used on average.
+/// A job's typical cores, from `runs` recent runs found in `tier`: the mean
+/// of the cores those not held by their cap used on average, or `held`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CoresEstimate {
     pub cores: f64,
     pub tier: Tier,
     pub runs: usize,
+    /// Set when `cores` is a cap that recent runs used nearly all of, above
+    /// the mean of the others (or with no others).
+    pub held: Option<u32>,
 }
 
 /// The cores a job is expected to use (decision 16): the mean, over its
 /// recent runs in the nearest tier that has any, of the cores each used on
 /// average. Fast failures and runs whose CPU was not measured are not
 /// counted. None for a job never seen.
+///
+/// A run told N cores (decision 17) that used at least `cpu_capped_pct` of
+/// them may have been held back by N: it shows the job needs about N or
+/// more, not how much more. Such a run is left out of the mean, and the
+/// largest such N is a floor under it. Otherwise a booking could only hold
+/// or fall: a job told N cannot use more than N, so one run slowed by load
+/// from outside the queue would lower the booking, and every run after it
+/// would be told, and use, no more than that.
 pub fn typical_cores(runs: &[Run], id: &Identity, settings: &Settings) -> Option<CoresEstimate> {
+    let capped = |r: &Run| {
+        r.told_cores
+            .zip(r.mean_cores)
+            .is_some_and(|(told, used)| used >= f64::from(told) * settings.cpu_capped_pct / 100.0)
+    };
     Tier::ALL.into_iter().find_map(|tier| {
-        let cores: Vec<f64> = recent(runs, id, tier, settings, |r| {
+        let found: Vec<&Run> = recent(runs, id, tier, settings, |r| {
             !r.fast_failure(settings) && r.mean_cores.is_some_and(f64::is_finite)
         })
-        .filter_map(|r| r.mean_cores)
         .collect();
-        (!cores.is_empty()).then(|| CoresEstimate {
-            cores: cores.iter().sum::<f64>() / cores.len() as f64,
+        let free: Vec<f64> = found
+            .iter()
+            .filter(|r| !capped(r))
+            .filter_map(|r| r.mean_cores)
+            .collect();
+        let mean = (!free.is_empty()).then(|| free.iter().sum::<f64>() / free.len() as f64);
+        let floor = found
+            .iter()
+            .filter(|r| capped(r))
+            .filter_map(|r| r.told_cores)
+            .max();
+        let (cores, held) = match (mean, floor) {
+            (Some(mean), Some(floor)) if f64::from(floor) > mean => (f64::from(floor), Some(floor)),
+            (Some(mean), _) => (mean, None),
+            (None, Some(floor)) => (f64::from(floor), Some(floor)),
+            (None, None) => return None,
+        };
+        Some(CoresEstimate {
+            cores,
             tier,
-            runs: cores.len(),
+            runs: found.len(),
+            held,
         })
     })
 }
