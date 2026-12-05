@@ -38,7 +38,7 @@ jobs:
         with:
           node-version: 22
       - if: runner.os == 'Linux'
-        run: node --test claude-code/hooks/line.test.ts
+        run: node --test tests/mod/line.test.ts
 
       - run: cargo clippy --locked --all-targets -- -D warnings
 

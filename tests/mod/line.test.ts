@@ -1,8 +1,9 @@
 // Which Bash lines the mod rewrites, and how (decision 27). Run with
-// `node --test claude-code/` (Node strips the types itself).
+// `node --test tests/mod/line.test.ts` (Node strips the types itself). It
+// lives outside claude-code/ so the mod's type-check and validation never see it.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { DEFAULT_PATTERNS, rewrite } from './line.ts'
+import { DEFAULT_PATTERNS, rewrite } from '../../claude-code/hooks/line.ts'
 
 const PACE = '/opt/pace/bin/pace'
 const wrap = (line: string) => rewrite(line, DEFAULT_PATTERNS, PACE)
