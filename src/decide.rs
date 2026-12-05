@@ -17,7 +17,12 @@
 //!   duration ends before the starved job could start, or its expected
 //!   memory, the starved job's and that of the others let past this way all
 //!   fit in what will be free once the jobs now running end. A job with no
-//!   expected duration can pass only the second test. When the starved job
+//!   expected duration can pass only the second test. A job that started
+//!   after the starved one became starved is taken to have been let past
+//!   it: its memory counts as staying beside the starved job, not as memory
+//!   that will be free, so the jobs let past on one poll cannot make room
+//!   for more on the next and hold the starved job back for ever. Every copy
+//!   reads that from the records alone, so all agree. When the starved job
 //!   could start is reckoned from the running jobs' expected ends; one whose
 //!   end is unknown, or past, is taken to end now, which errs towards the
 //!   starved job.
@@ -57,9 +62,11 @@ pub struct Waiting {
 }
 
 /// A job holding memory, as the decision sees it: what it frees when it
-/// ends, and when it is expected to end (None: unknown).
+/// ends, when it started (None: unknown) and when it is expected to end
+/// (None: unknown).
 struct Holder {
     frees: i128,
+    started_ms: Option<u64>,
     ends_ms: Option<u64>,
 }
 
@@ -68,6 +75,7 @@ impl Holder {
         Holder {
             // Its promise not yet grown into, and what it already uses.
             frees: i128::from(record.expected_mem.max(record.measured_mem.unwrap_or(0))),
+            started_ms: record.started_ms,
             ends_ms: record
                 .started_ms
                 .zip(record.expected_duration_ms)
@@ -78,6 +86,7 @@ impl Holder {
     fn admitted(record: &Record, now_ms: u64) -> Holder {
         Holder {
             frees: i128::from(record.expected_mem),
+            started_ms: Some(now_ms),
             ends_ms: record
                 .expected_duration_ms
                 .map(|length| now_ms.saturating_add(length)),
@@ -93,15 +102,24 @@ struct Starved {
     drained: i128,
     /// When it could start at the earliest, in ms since the Unix epoch.
     could_start_ms: u64,
-    /// Memory of the jobs let past it because they fit beside it once the
-    /// running jobs end.
+    /// Memory of the jobs let past it: those admitted this pass because
+    /// they fit beside it once the running jobs end, and those holding
+    /// memory that started after it became starved.
     beside: i128,
 }
 
 impl Starved {
-    fn new(record: &Record, free: i128, holders: &[Holder], now_ms: u64) -> Starved {
+    /// `since_ms`: when `record` became starved.
+    fn new(record: &Record, since_ms: u64, free: i128, holders: &[Holder], now_ms: u64) -> Starved {
         let need = i128::from(record.expected_mem);
         let drained = free + holders.iter().map(|h| h.frees).sum::<i128>();
+        // Started once it was starved, so let past it: still there beside
+        // it, whenever the jobs that were running before end.
+        let beside = holders
+            .iter()
+            .filter(|h| h.started_ms.is_some_and(|start| start >= since_ms))
+            .map(|h| h.frees)
+            .sum();
         let mut ends: Vec<(u64, i128)> = holders
             .iter()
             .map(|h| (h.ends_ms.map_or(now_ms, |end| end.max(now_ms)), h.frees))
@@ -121,7 +139,7 @@ impl Starved {
             need,
             drained,
             could_start_ms,
-            beside: 0,
+            beside,
         }
     }
 
@@ -209,8 +227,11 @@ pub fn decide(
             }
             free -= need;
             holders.push(Holder::admitted(waiter, now_ms));
-        } else if starved.is_none() && order::starved(waiter, now_ms, settings) {
-            starved = Some(Starved::new(waiter, free, &holders, now_ms));
+        } else if starved.is_none()
+            && let Some(since_ms) = order::starved_since(waiter, settings)
+            && since_ms <= now_ms
+        {
+            starved = Some(Starved::new(waiter, since_ms, free, &holders, now_ms));
         }
     }
     unreachable!("`me` is always among the waiters")

@@ -14,8 +14,7 @@
 //! flags:
 //!
 //! - A flag that takes a separate value (`--name VALUE`) must be listed in
-//!   [`VALUE_FLAGS`] in every version from this one on. The flags later
-//!   slices of the spec plan are listed already.
+//!   [`VALUE_FLAGS`] in every version from this one on.
 //! - Any other new flag takes no value, or takes it only as `--flag=VALUE`.
 //! - A flag that takes a value is long-form only. A short alias such as
 //!   `-p urgent` would be read by an older copy as an unknown flag with no
@@ -78,11 +77,10 @@ Environment:
   PACE_PRIORITY  the default for --priority
 ";
 
-/// Flags that take a separate value: `--mem` and those later slices add
-/// (`--name`, decision 13; `--priority`, decision 19; `--timeout`, decision
-/// 24). A version that does not use one still skips its value, so that the
-/// value is not mistaken for the command. See the module docs before adding
-/// a flag.
+/// Flags that take a separate value: `--mem`, `--name` (decision 13),
+/// `--priority` (decision 19) and `--timeout` (decision 24). A version that
+/// does not use one still skips its value, so that the value is not mistaken
+/// for the command. See the module docs before adding a flag.
 const VALUE_FLAGS: [&str; 4] = ["--mem", "--name", "--priority", "--timeout"];
 
 enum Invocation {

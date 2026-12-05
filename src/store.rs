@@ -408,6 +408,7 @@ fn unreadable(seq: u64, expected_mem: u64) -> Record {
         measured_mem: None,
         runtime_limit_secs: None,
         expected_duration_ms: None,
+        history_nearby: None,
         extra: Default::default(),
     }
 }

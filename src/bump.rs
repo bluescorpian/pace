@@ -4,13 +4,16 @@
 //! the tool, so only its class is patched, under the global lock; that copy
 //! takes the change in on its next poll, and every other copy orders by it
 //! from their next decision. A job keeps the aging it has earned (see
-//! `aging_secs`).
+//! `aging_secs`), so one bumped down can still order above the class named;
+//! the line printed then says the class it orders as.
 
 use std::io::{self, Write};
+use std::time::Duration;
 
 use crate::msg;
+use crate::order;
 use crate::paths;
-use crate::record::{Priority, State};
+use crate::record::{Priority, State, now_ms};
 use crate::settings::Settings;
 use crate::store::Store;
 
@@ -76,11 +79,23 @@ pub fn bump(opts: &Opts) -> Result<(), String> {
         .update(&mut record, |r| r.priority = opts.class)
         .map_err(|err| err.to_string())?;
     drop(locked);
-    let line = if was == opts.class {
-        format!("job {} was already {}\n", opts.seq, opts.class)
+    let mut line = if was == opts.class {
+        format!("job {} was already {}", opts.seq, opts.class)
     } else {
-        format!("job {} is now {} (was {was})\n", opts.seq, opts.class)
+        format!("job {} is now {} (was {was})", opts.seq, opts.class)
     };
+    // It keeps the aging it has earned, so it may order above the class
+    // just set (decision 21): say so rather than let "bulk" mislead.
+    let now = now_ms();
+    let ordered = order::class(&record, now, &settings);
+    if ordered != opts.class {
+        let waited = Duration::from_millis(now.saturating_sub(record.arrived_ms));
+        line.push_str(&format!(
+            ", but it has waited {}, so it orders as {ordered}",
+            msg::duration(waited)
+        ));
+    }
+    line.push('\n');
     io::stdout()
         .write_all(line.as_bytes())
         .map_err(|err| err.to_string())

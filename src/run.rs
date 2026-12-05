@@ -20,7 +20,7 @@ use crate::duration;
 use crate::estimate::{self, DurationEstimate, Limit, LimitFrom, MemEstimate, MemFrom};
 use crate::guard::{self, Held, Verdict};
 use crate::history::{self, Run};
-use crate::identity::Identity;
+use crate::identity::{Identity, Tier};
 use crate::measure::{self, Tracker};
 use crate::msg;
 use crate::paths;
@@ -133,6 +133,14 @@ impl Plan {
 }
 
 impl Plan {
+    /// Whether both the expected duration and the expected memory come from
+    /// runs in this directory or another worktree of the repository.
+    fn history_nearby(&self) -> bool {
+        let near = |tier| matches!(tier, Tier::Dir | Tier::Repo);
+        matches!(self.mem.from, MemFrom::History { tier, .. } if near(tier))
+            && self.duration.is_some_and(|d| near(d.tier))
+    }
+
     /// The record of a job with this plan joining the queue as `seq` at
     /// `now_ms`.
     pub fn record(&self, seq: u64, wrapper: ProcId, now_ms: u64) -> Record {
@@ -160,6 +168,7 @@ impl Plan {
             expected_duration_ms: self
                 .duration
                 .map(|d| u64::try_from(d.duration.as_millis()).unwrap_or(u64::MAX)),
+            history_nearby: Some(self.history_nearby()),
             extra: Default::default(),
         }
     }

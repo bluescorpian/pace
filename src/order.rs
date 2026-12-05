@@ -7,8 +7,9 @@
 //!
 //! 1. Starved jobs: those that have waited `starvation_secs` since they
 //!    arrived, earliest arrival first, whatever their class or length.
-//! 2. The fast lane: jobs whose recorded runs show them short and small
-//!    (`fast_lane_secs`, `fast_lane_mem`), ahead of every class.
+//! 2. The fast lane: jobs whose recorded runs in this directory or
+//!    repository show them short and small (`fast_lane_secs`,
+//!    `fast_lane_mem`), ahead of every class.
 //! 3. The rest by class, `urgent` first, each job's class raised one step
 //!    for every `aging_secs` it has waited, up to `urgent`.
 //!
@@ -35,19 +36,30 @@ pub fn class(record: &Record, now_ms: u64, settings: &Settings) -> Priority {
     record.priority.raised(steps)
 }
 
+/// When a job becomes starved (decision 22), in ms since the Unix epoch:
+/// its arrival plus the starvation limit. None with the limit turned off.
+pub fn starved_since(record: &Record, settings: &Settings) -> Option<u64> {
+    settings.starvation().map(|limit| {
+        let limit = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+        record.arrived_ms.saturating_add(limit)
+    })
+}
+
 /// Whether a waiting job has waited past the starvation limit (decision 22).
 pub fn starved(record: &Record, now_ms: u64, settings: &Settings) -> bool {
-    settings
-        .starvation()
-        .is_some_and(|limit| waited(record, now_ms) >= limit)
+    starved_since(record, settings).is_some_and(|since| now_ms >= since)
 }
 
 /// Whether a job's recorded runs show it short and small (decision 23): its
 /// expected duration and its expected memory both come from history and are
 /// within `fast_lane_secs` and `fast_lane_mem`. A size given by `--mem` is
-/// the caller's word, not history's, so it does not qualify.
+/// the caller's word, not history's, so it does not qualify. Nor do runs of
+/// the same program elsewhere (history tier 3): a first `cargo test` in a
+/// large workspace is not shown short by a small crate's runs. They still
+/// order it among its class.
 pub fn fast_lane(record: &Record, settings: &Settings) -> bool {
     record.mem_source == Some(MemSource::History)
+        && record.history_nearby == Some(true)
         && record.expected_mem <= settings.fast_lane_mem.0
         && record
             .expected_duration_ms

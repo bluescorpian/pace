@@ -164,10 +164,11 @@ pub struct Settings {
     /// queue recorded (docs/design/research/session-workload.md).
     pub starvation_secs: u64,
 
-    /// A job whose recorded runs show it this short (the median of its recent
-    /// successes, in seconds) and no larger than `fast_lane_mem` starts ahead
-    /// of the queue (decision 23); memory reservation and the guards still
-    /// apply. Starting value 60: narrowed gates typically take 20 to 60 s,
+    /// A job whose recorded runs in its directory or repository show it this
+    /// short (the median of its recent successes, in seconds) and no larger
+    /// than `fast_lane_mem` starts ahead of the queue (decision 23); memory
+    /// reservation and the guards still apply. Runs of the same program
+    /// elsewhere do not qualify it (see [`crate::order::fast_lane`]). Starting value 60: narrowed gates typically take 20 to 60 s,
     /// and those were what waited behind hour-long runs
     /// (docs/design/research/existing-queues.md).
     pub fast_lane_secs: u64,

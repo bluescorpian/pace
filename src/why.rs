@@ -73,7 +73,7 @@ pub fn why(opts: &RunOpts) -> Result<(), String> {
     if order::fast_lane(&me, &settings) {
         writeln!(
             out,
-            "fast lane: its recorded runs take at most {} and {}, so it goes ahead of the queue",
+            "fast lane: its recorded runs here take at most {} and {}, so it goes ahead of the queue",
             msg::duration(Duration::from_secs(settings.fast_lane_secs)),
             size::format(settings.fast_lane_mem.0)
         )

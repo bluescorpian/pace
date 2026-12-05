@@ -161,6 +161,13 @@ pub struct Record {
     /// rather than worked out by each from history. Added in rules 3.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_duration_ms: Option<u64>,
+    /// Whether the expected duration and the expected memory both come from
+    /// runs in the job's directory or another worktree of its repository
+    /// (history tiers 1 and 2), not from the same program elsewhere. Only
+    /// such a job can take the fast lane (decision 23). Unknown counts as
+    /// no. Added in rules 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_nearby: Option<bool>,
     /// Fields this version does not know, from a newer one: kept as read
     /// and written back unchanged.
     #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
