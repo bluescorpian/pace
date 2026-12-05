@@ -16,7 +16,8 @@
 
 /** One heavy pattern: words a command must start with. A word ending in `*`
  *  matches any word with that prefix. The first word also matches a path
- *  whose last component it is (`node_modules/.bin/vitest`). */
+ *  whose last component it is (`node_modules/.bin/vitest`). Not the
+ *  character globs of pace's `priority` patterns (src/priority.rs). */
 export type Pattern = readonly string[]
 
 /**

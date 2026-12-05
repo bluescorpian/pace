@@ -96,7 +96,9 @@ Set in `/config`, or under `pluginConfigs.pace.options` in settings:
   (`node_modules/.bin/vitest`). Empty: the defaults in
   [`hooks/line.ts`](hooks/line.ts), which name steps, never whole gate
   scripts, since a wrapped gate holds its worst step's memory for its whole
-  run.
+  run. These are word prefixes, not the character globs
+  of pace's own `priority` patterns in `config.toml` (`src/priority.rs`),
+  where `pnpm test*` also matches `pnpm test:e2e`.
 - `binary`: pace's absolute path. Empty: the first `pace` on `PATH`.
 
 ## Limitations
