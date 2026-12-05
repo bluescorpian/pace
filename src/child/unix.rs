@@ -1,5 +1,6 @@
 //! Unix: process groups and signal forwarding. See the parent module.
 
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus};
@@ -44,6 +45,11 @@ pub fn pending_signal() -> Option<i32> {
         0 => None,
         signal => Some(signal),
     }
+}
+
+/// Unix resolves the program through `PATH` at exec, as a shell does.
+pub fn resolve(program: &OsStr) -> OsString {
+    program.to_owned()
 }
 
 pub struct JobState;

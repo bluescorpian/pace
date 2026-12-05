@@ -1,8 +1,10 @@
 //! Windows: a kill-on-close job object and console control handling. See
 //! the parent module.
 
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::mem::size_of;
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 use std::ptr::null;
 
@@ -33,6 +35,37 @@ pub fn die_by(_signal: i32) -> ! {
 }
 
 /// Held only to be dropped when the child has exited.
+/// Finds a bare program name the way a Windows shell would. The standard
+/// library searches `PATH` for `NAME.exe` only, so `pnpm`, which npm installs
+/// as `pnpm.cmd`, would not be found although the shell runs it. A bare name
+/// with no extension is looked up with each `PATHEXT` extension in each
+/// `PATH` directory; the first file found is run by its full path, which the
+/// standard library starts correctly whether it is an executable or a batch
+/// file. Anything else is passed through for the standard library to
+/// resolve.
+pub fn resolve(program: &OsStr) -> OsString {
+    let path = Path::new(program);
+    let bare = path.components().count() == 1 && path.extension().is_none();
+    if !bare {
+        return program.to_owned();
+    }
+    let exts = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+    let Some(dirs) = std::env::var_os("PATH") else {
+        return program.to_owned();
+    };
+    for dir in std::env::split_paths(&dirs).filter(|d| !d.as_os_str().is_empty()) {
+        for ext in exts.split(';').filter(|e| !e.is_empty()) {
+            let mut name = program.to_owned();
+            name.push(ext);
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return candidate.into_os_string();
+            }
+        }
+    }
+    program.to_owned()
+}
+
 pub struct JobState {
     _job: Option<JobObject>,
 }

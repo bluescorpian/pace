@@ -62,7 +62,7 @@ pub struct Job {
 
 /// Starts `command` as job `seq`.
 pub fn spawn(command: &[OsString], seq: u64) -> io::Result<Job> {
-    let mut cmd = Command::new(&command[0]);
+    let mut cmd = Command::new(os::resolve(&command[0]));
     cmd.args(&command[1..]).env(JOB_ENV, seq.to_string());
     let (child, os) = os::spawn(cmd)?;
     Ok(Job { child, os })
@@ -84,7 +84,7 @@ impl Job {
 /// Runs `command` with no queueing and no record, ending the way it ends:
 /// for nested calls and when scheduling has failed.
 pub fn run_direct(command: &[OsString]) -> ! {
-    let mut cmd = Command::new(&command[0]);
+    let mut cmd = Command::new(os::resolve(&command[0]));
     cmd.args(&command[1..]);
     match os::run_direct(cmd) {
         Ok(status) => exit_like(status),
