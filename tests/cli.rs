@@ -1274,6 +1274,11 @@ fn the_class_comes_from_the_flag_then_the_environment_then_a_config_pattern() {
 #[test]
 fn bump_changes_the_class_of_a_waiting_job() {
     let dir = state("bump");
+    std::fs::write(
+        dir.join("config.toml"),
+        "poll_interval_ms = 50\naging_secs = 1\n",
+    )
+    .unwrap();
     let work = scratch("bump-work");
     let first = held(&dir, &work, "a", "4G");
     let second = pace(&dir, "6G/16G")
@@ -1303,8 +1308,33 @@ fn bump_changes_the_class_of_a_waiting_job() {
     assert!(out.status.success(), "{}", text(&out.stderr));
     let row = class_of("waiting");
     assert!(row.contains("urgent") && !row.contains("bulk"), "{row}");
+    // Two aging steps on, a job bumped down to bulk still orders as urgent,
+    // and bump says so.
+    std::thread::sleep(Duration::from_millis(2100));
+    let out = run(pace(&dir, "6G/16G").args(["bump", &seq, "bulk"]));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let said = text(&out.stdout);
+    assert!(said.contains("orders as urgent"), "{said}");
 
     release(&work, "a");
     assert!(finish(first).status.success());
     assert!(finish(second).status.success());
+}
+
+#[test]
+fn runs_of_the_same_program_elsewhere_never_put_a_job_in_the_fast_lane() {
+    let dir = state("fast-lane-tier");
+    let here = scratch("fast-lane-here");
+    let elsewhere = scratch("fast-lane-elsewhere");
+    let cmd = exit_code_script();
+    let out = run(pace(&dir, "6G/16G")
+        .current_dir(&here)
+        .env("PACE_PEAK", "100M")
+        .env("CODE", "0")
+        .args(&cmd));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let report = why(&dir, &here, &cmd);
+    assert!(report.contains("fast lane"), "{report}");
+    let report = why(&dir, &elsewhere, &cmd);
+    assert!(!report.contains("fast lane"), "{report}");
 }

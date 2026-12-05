@@ -35,6 +35,7 @@ fn job(seq: u64, state: State, mem: u64) -> Record {
         measured_mem: None,
         runtime_limit_secs: None,
         expected_duration_ms: None,
+        history_nearby: None,
         extra: Default::default(),
     }
 }
@@ -241,6 +242,7 @@ fn past_a_starved_job_a_job_that_ends_before_it_could_start_starts() {
 fn past_a_starved_job_the_fast_lane_must_also_pass_one_of_the_tests() {
     let mut fast = later(G, Some(30_000));
     fast.mem_source = Some(MemSource::History);
+    fast.history_nearby = Some(true);
     // 1 + 8 fits in 10 GiB: it passes.
     assert!(behind_a_big_job(true, &fast));
     // A starved job of 9.5 GiB leaves no room beside it, and the running job
@@ -258,6 +260,7 @@ fn fast(seq: u64) -> Record {
     let mut r = waiter(seq, Priority::Bulk, 0, Some(30_000));
     r.expected_mem = G / 2;
     r.mem_source = Some(MemSource::History);
+    r.history_nearby = Some(true);
     r
 }
 
@@ -274,6 +277,11 @@ fn a_job_history_shows_short_and_small_starts_ahead_of_the_queue() {
     told.mem_source = Some(MemSource::Flag);
     let queue = [waiter(1, Priority::Urgent, 0, Some(1000)), told];
     assert_eq!(start_order(&queue), [1, 3]);
+    // Nor are runs of the same program elsewhere.
+    let mut elsewhere = fast(3);
+    elsewhere.history_nearby = Some(false);
+    let queue = [waiter(1, Priority::Urgent, 0, Some(1000)), elsewhere];
+    assert_eq!(start_order(&queue), [1, 3]);
 }
 
 #[test]
@@ -283,4 +291,29 @@ fn the_fast_lane_still_needs_the_memory_to_fit() {
     let me = fast(2);
     assert!(!starts(&[running.clone(), me.clone()], &me, 5 * G + G / 4));
     assert!(starts(&[running, me.clone()], &me, 6 * G));
+}
+
+#[test]
+fn jobs_let_past_a_starved_job_do_not_make_room_for_more() {
+    // 10 GiB; 6 GiB running since before the starved 8 GiB job starved.
+    let mut running = job(1, State::Running, 6 * G);
+    running.started_ms = Some(NOW - 40 * MIN);
+    let mut big = waiter(2, Priority::Bulk, 31 * MIN, None);
+    big.expected_mem = 8 * G;
+    let small = |seq| {
+        let mut r = waiter(seq, Priority::Urgent, 0, None);
+        r.expected_mem = 2 * G;
+        r
+    };
+    // The first small job fits beside it once the running one ends.
+    let first = small(3);
+    let all = [running.clone(), big.clone(), first.clone()];
+    assert!(starts(&all, &first, 10 * G));
+    // While it runs, the next is held: the first stays beside the starved job.
+    let mut first = first;
+    first.state = State::Running;
+    first.started_ms = Some(NOW);
+    let next = small(4);
+    let all = [running, big, first, next.clone()];
+    assert!(!starts(&all, &next, 10 * G));
 }
