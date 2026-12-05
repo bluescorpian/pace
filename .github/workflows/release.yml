@@ -1,0 +1,184 @@
+name: Release
+
+# A version tag (v0.1.0) builds the archives, installs them on fresh runners
+# and checks them there, then makes a draft GitHub release holding them; the
+# draft is published by hand. workflow_dispatch runs the same build and
+# checks on any branch and stops there, leaving the archives as artifacts.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      # Each target builds natively on its own runner, which the install job
+      # below repeats. Linux is musl, linked statically, so one binary runs on
+      # any distribution.
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # The toolchain rust-toolchain.toml pins, plus this target's std.
+      - run: rustup toolchain install && rustup target add "$TARGET"
+
+      # The C runtime linked in, so the binary needs no Visual C++
+      # Redistributable (the Rust Reference, "Static and dynamic C runtimes").
+      - if: runner.os == 'Windows'
+        run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+
+      - run: cargo build --release --locked --target "$TARGET"
+
+      - name: Package
+        run: |
+          mkdir dist
+          bin="target/$TARGET/release/pace"
+          if [ "$RUNNER_OS" = Windows ]; then
+            archive="pace-$TARGET.zip"
+            cp "$bin.exe" README.md LICENSE-MIT LICENSE-APACHE dist/
+            (cd dist && pwsh -NoProfile -Command \
+              "Compress-Archive -Path pace.exe,README.md,LICENSE-MIT,LICENSE-APACHE -DestinationPath $archive" &&
+              rm pace.exe README.md LICENSE-MIT LICENSE-APACHE)
+          else
+            archive="pace-$TARGET.tar.gz"
+            cp "$bin" README.md LICENSE-MIT LICENSE-APACHE dist/
+            (cd dist && tar czf "$archive" pace README.md LICENSE-MIT LICENSE-APACHE &&
+              rm pace README.md LICENSE-MIT LICENSE-APACHE)
+          fi
+          cd dist
+          if command -v sha256sum >/dev/null; then
+            sha256sum "$archive" > "$archive.sha256"
+          else
+            shasum -a 256 "$archive" > "$archive.sha256"
+          fi
+          cat "$archive.sha256"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pace-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  # Slice 1's done-check on a fresh runner per target, against pace installed
+  # from the archive by the README's Install steps (the download aside: the
+  # archive comes from this run's artifacts). Nothing here builds pace.
+  install:
+    name: install ${{ matrix.target }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { target: x86_64-apple-darwin, os: macos-15-intel }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts/release-smoke.py
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: pace-${{ matrix.target }}
+          path: download
+
+      # README.md, Install: Linux and macOS.
+      - if: runner.os != 'Windows'
+        working-directory: download
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            shasum -a 256 -c "pace-$TARGET.tar.gz.sha256"
+          else
+            sha256sum -c "pace-$TARGET.tar.gz.sha256"
+          fi
+          tar xzf "pace-$TARGET.tar.gz" pace
+          mkdir -p ~/.local/bin
+          mv pace ~/.local/bin/
+          # The README has the user add ~/.local/bin to PATH if it is not.
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      # README.md, Install: Windows.
+      - if: runner.os == 'Windows'
+        working-directory: download
+        shell: pwsh
+        run: |
+          $archive = "pace-$env:TARGET.zip"
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne (Get-Content "$archive.sha256").Split(' ')[0]) {
+            throw "checksum mismatch"
+          }
+          $dir = "$env:LOCALAPPDATA\Programs\pace"
+          Expand-Archive $archive -DestinationPath $dir -Force
+          [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ";$dir", 'User')
+          # A user's new terminal reads the user Path; later steps read this.
+          Add-Content $env:GITHUB_PATH $dir
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: pace on PATH is the installed one
+        shell: bash
+        run: |
+          command -v pace
+          pace --version
+          pace status
+
+      - name: Slice 1's done-check
+        shell: bash
+        run: python scripts/release-smoke.py
+
+  release:
+    name: draft release
+    needs: install
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      # The tag names the version that Cargo.toml and the mod's manifest carry.
+      - name: Versions match the tag
+        run: |
+          want="${GITHUB_REF_NAME#v}"
+          cargo=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          plugin=$(jq -r .version claude-code/.claude-plugin/plugin.json)
+          echo "tag $want, Cargo.toml $cargo, plugin.json $plugin"
+          [ "$cargo" = "$want" ] && [ "$plugin" = "$want" ]
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: pace-*
+          merge-multiple: true
+
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --draft --verify-tag --generate-notes dist/*
