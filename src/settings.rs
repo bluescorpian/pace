@@ -135,8 +135,10 @@ pub struct Settings {
     /// The runtime limit, in seconds, of a command with no recorded success
     /// in this repository (decision 24): generous, since nothing is known
     /// about it. Starting value 10800 (three hours). Each run stopped at it
-    /// raises the next limit `limit_factor`-fold; `--timeout` sets one
-    /// directly.
+    /// raises the next limit `limit_factor`-fold; for a command with a
+    /// recorded success, stops raise it no further than this or
+    /// `limit_factor` times that success, whichever is longer (see
+    /// `estimate::runtime_limit`). `--timeout` sets one directly.
     pub limit_ceiling_secs: u64,
 
     /// When a job is stopped for passing its runtime limit, how long its

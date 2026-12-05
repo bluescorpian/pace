@@ -99,11 +99,14 @@ pub enum LimitFrom {
     Flag,
     /// `limit_factor` times `longest`, the longest of the recent successes
     /// and stopped runs in `tier`, at least `limit_floor_secs`. `stopped`:
-    /// `longest` is a run stopped at its limit.
+    /// `longest` is a run stopped at its limit. `capped`: stops had raised
+    /// it past the cap, the larger of `limit_ceiling_secs` and
+    /// `limit_factor` times the longest success, and it is the cap.
     History {
         tier: Tier,
         longest: Duration,
         stopped: bool,
+        capped: bool,
     },
     /// No recorded success, but runs stopped at their limit in `tier`:
     /// `limit_factor` times the longest of them, at least
@@ -135,6 +138,13 @@ pub struct Limit {
 /// (fail-open: the tool never turns a command that would have run into one
 /// that never can). A caller's short `--timeout` that stopped a run never
 /// lowers a limit, since only the longest run counts.
+///
+/// With a recorded success, stops raise the limit no further than the
+/// larger of `limit_ceiling_secs` and `limit_factor` times the longest
+/// success: otherwise a command that now hangs every time would be let run
+/// five times longer on each run, and the limit would stop protecting
+/// anything. A command that legitimately outgrows even that cap needs
+/// `--timeout`, which the stop line names.
 pub fn runtime_limit(
     runs: &[Run],
     id: &Identity,
@@ -165,8 +175,11 @@ pub fn runtime_limit(
                 } else {
                     success
                 };
-                let after = longest
-                    .mul_f64(factor)
+                let cap = success.mul_f64(factor).max(ceiling);
+                let scaled = longest.mul_f64(factor);
+                let capped = scaled > cap;
+                let after = scaled
+                    .min(cap)
                     .max(Duration::from_secs(settings.limit_floor_secs));
                 return Limit {
                     after: Some(after),
@@ -174,6 +187,7 @@ pub fn runtime_limit(
                         tier,
                         longest,
                         stopped,
+                        capped,
                     },
                 };
             }

@@ -153,9 +153,19 @@ pub fn describe_limit(limit: &Limit, settings: &Settings) -> String {
         LimitFrom::Flag if limit.after.is_none() => "none (--timeout 0)".into(),
         LimitFrom::Flag => "set by --timeout or PACE_TIMEOUT".into(),
         LimitFrom::History {
+            capped: true, tier, ..
+        } => format!(
+            "raised by runs stopped at their limit, up to the cap {}: the longer of {} and {}x \
+             the longest recent success",
+            tier.describe(),
+            msg::duration(Duration::from_secs(settings.limit_ceiling_secs)),
+            settings.limit_factor,
+        ),
+        LimitFrom::History {
             tier,
             longest,
             stopped,
+            capped: false,
         } => format!(
             "{}x the longest recent {} {} ({}), at least {}",
             settings.limit_factor,
@@ -416,7 +426,7 @@ impl Queue<'_> {
                     },
                     || {
                         let next = match limit.from {
-                            LimitFrom::Flag => "",
+                            LimitFrom::Flag | LimitFrom::History { capped: true, .. } => "",
                             _ => " The next run's limit allows for this one;",
                         };
                         msg::say(format_args!(
