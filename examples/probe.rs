@@ -1,0 +1,313 @@
+//! Probes of OS behaviour the design rests on (spec, slice 1). Each prints
+//! what it observed; none asserts, because the point is to learn what the OS
+//! does. CI runs them on Linux, macOS and Windows.
+//!
+//! ```text
+//! probe capacity                 the free-memory reading and its parts
+//! probe start-time               whether a process's start time reads stably
+//! probe lock-release             how soon a killed holder's file lock frees
+//! probe kill-tree PACE_BINARY    what happens to a job's tree when its
+//!                                wrapper is killed, and when its place frees
+//! probe all PACE_BINARY          every probe above
+//! ```
+//!
+//! The remaining arguments are the probe's own helpers, run as children.
+
+use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use pace::record::ProcId;
+use pace::sys::{self, Probe};
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let arg = |i: usize| args.get(i).map(String::as_str);
+    match arg(0) {
+        Some("capacity") => capacity(),
+        Some("start-time") => start_time(),
+        Some("lock-release") => lock_release(),
+        Some("kill-tree") => kill_tree(Path::new(arg(1).expect("kill-tree needs the pace binary"))),
+        Some("all") => {
+            let pace = Path::new(arg(1).expect("all needs the pace binary"));
+            capacity();
+            start_time();
+            lock_release();
+            kill_tree(pace);
+        }
+        // Helpers.
+        Some("sleep") => sleep(Duration::from_secs(
+            arg(1).and_then(|s| s.parse().ok()).unwrap_or(30),
+        )),
+        Some("hold") => {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(arg(1).unwrap())
+                .unwrap();
+            file.lock().unwrap();
+            fs::write(format!("{}.ready", arg(1).unwrap()), b"").unwrap();
+            sleep(Duration::from_secs(60));
+        }
+        Some("tree") => {
+            let mut grandchild = Command::new(std::env::current_exe().unwrap())
+                .args(["sleep", "20"])
+                .spawn()
+                .unwrap();
+            let pids = format!("{} {}", std::process::id(), grandchild.id());
+            fs::write(arg(1).unwrap(), pids).unwrap();
+            let _ = grandchild.wait();
+        }
+        _ => {
+            eprintln!(
+                "usage: probe capacity | start-time | lock-release | kill-tree PACE | all PACE"
+            );
+            std::process::exit(2);
+        }
+    }
+}
+
+fn say(probe: &str, line: impl std::fmt::Display) {
+    println!("probe {probe}: {line}");
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("pace-probe-{}-{name}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn helper(args: &[&str]) -> Command {
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(args).stdin(Stdio::null());
+    cmd
+}
+
+fn wait_for(path: &Path, limit: Duration) -> bool {
+    let began = Instant::now();
+    while !path.exists() {
+        if began.elapsed() > limit {
+            return false;
+        }
+        sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+fn capacity() {
+    match sys::memory() {
+        Ok(cap) => say(
+            "capacity",
+            format_args!(
+                "total {} bytes ({}), available {} bytes ({}, {:.1}% of total)",
+                cap.total,
+                pace::size::format(cap.total),
+                cap.available,
+                pace::size::format(cap.available),
+                cap.available as f64 * 100.0 / cap.total as f64
+            ),
+        ),
+        Err(err) => say("capacity", format_args!("FAILED to read: {err}")),
+    }
+}
+
+fn start_time() {
+    let me = sys::current().expect("own start time");
+    let stable = (0..1000).all(|_| sys::current().map(|p| p == me).unwrap_or(false));
+    say(
+        "start-time",
+        format_args!(
+            "own start {} read 1000 times: {}",
+            me.start,
+            if stable { "stable" } else { "UNSTABLE" }
+        ),
+    );
+
+    let mut child = helper(&["sleep", "2"]).spawn().unwrap();
+    let pid = child.id();
+    let first = sys::process(pid);
+    let mut changes = 0;
+    for _ in 0..50 {
+        if sys::process(pid) != first {
+            changes += 1;
+        }
+        sleep(Duration::from_millis(20));
+    }
+    say(
+        "start-time",
+        format_args!("child {pid} read {first:?} 50 times over 1s, {changes} differed"),
+    );
+    // Exited but not yet waited for: a zombie on Unix, a process object
+    // still held open on Windows. Either way it must read as gone.
+    sleep(Duration::from_millis(1500));
+    say(
+        "start-time",
+        format_args!("child after exit, before reaping: {:?}", sys::process(pid)),
+    );
+    child.wait().unwrap();
+    say(
+        "start-time",
+        format_args!("child after reaping: {:?}", sys::process(pid)),
+    );
+    if let Probe::Alive { start } = first {
+        say(
+            "start-time",
+            format_args!(
+                "is_alive(child) after exit: {}",
+                sys::is_alive(ProcId { pid, start })
+            ),
+        );
+    }
+}
+
+fn lock_release() {
+    let dir = scratch("lock");
+    let file = dir.join("held.lock");
+    let mut holder = helper(&["hold", file.to_str().unwrap()]).spawn().unwrap();
+    if !wait_for(&dir.join("held.lock.ready"), Duration::from_secs(10)) {
+        say("lock-release", "FAILED: holder never took the lock");
+        let _ = holder.kill();
+        let _ = holder.wait();
+        return;
+    }
+    let probe = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&file)
+        .unwrap();
+    say(
+        "lock-release",
+        format_args!(
+            "while holder lives, try_lock: {:?}",
+            probe.try_lock().map_err(|e| e.to_string())
+        ),
+    );
+    holder.kill().unwrap();
+    let killed = Instant::now();
+    let mut freed = None;
+    while killed.elapsed() < Duration::from_secs(10) {
+        if probe.try_lock().is_ok() {
+            freed = Some(killed.elapsed());
+            break;
+        }
+        sleep(Duration::from_millis(1));
+    }
+    match freed {
+        Some(after) => say(
+            "lock-release",
+            format_args!("lock free {after:?} after the holder was killed (before it was reaped)"),
+        ),
+        None => say(
+            "lock-release",
+            "lock still held 10s after the holder was killed",
+        ),
+    }
+    let _ = holder.wait();
+    let _ = fs::remove_dir_all(dir);
+}
+
+fn kill_tree(pace: &Path) {
+    let dir = scratch("tree");
+    let state = dir.join("state");
+    let pids_file = dir.join("pids");
+    let probe_exe: OsString = std::env::current_exe().unwrap().into();
+    let mut wrapper = Command::new(pace)
+        .env("PACE_DIR", &state)
+        .env("PACE_CAPACITY", "8G/8G")
+        .args(["--mem", "1G", "--"])
+        .arg(&probe_exe)
+        .args(["tree".as_ref(), pids_file.as_os_str()])
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    if !wait_for(&pids_file, Duration::from_secs(20)) {
+        say("kill-tree", "FAILED: the job never started");
+        let _ = wrapper.kill();
+        let _ = wrapper.wait();
+        return;
+    }
+    let text = fs::read_to_string(&pids_file).unwrap();
+    let pids: Vec<u32> = text
+        .split_whitespace()
+        .map(|p| p.parse().unwrap())
+        .collect();
+    let (root, grandchild) = (pids[0], pids[1]);
+    let id = |pid| match sys::process(pid) {
+        Probe::Alive { start } => Some(ProcId { pid, start }),
+        _ => None,
+    };
+    let (root_id, grandchild_id) = (id(root).unwrap(), id(grandchild).unwrap());
+    let job_lock = fs::read_dir(state.join("jobs"))
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| p.extension().is_some_and(|x| x == "lock"))
+        .unwrap();
+
+    wrapper.kill().unwrap();
+    let killed = Instant::now();
+    let _ = wrapper.wait();
+    let lock_free = || {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&job_lock)
+            .map(|f| f.try_lock().is_ok())
+            .unwrap_or(true)
+    };
+    let mut lock_freed = None;
+    while killed.elapsed() < Duration::from_secs(5) {
+        if lock_free() {
+            lock_freed = Some(killed.elapsed());
+            break;
+        }
+        sleep(Duration::from_millis(5));
+    }
+    say(
+        "kill-tree",
+        format_args!("wrapper killed; job lock free after {lock_freed:?}"),
+    );
+    sleep(Duration::from_millis(500));
+    say(
+        "kill-tree",
+        format_args!(
+            "500ms later: root alive {}, grandchild alive {}",
+            sys::is_alive(root_id),
+            sys::is_alive(grandchild_id)
+        ),
+    );
+    let status = Command::new(pace)
+        .env("PACE_DIR", &state)
+        .arg("status")
+        .output()
+        .unwrap();
+    for line in String::from_utf8_lossy(&status.stdout).lines() {
+        say("kill-tree", format_args!("status | {line}"));
+    }
+    // Wait for the root to end on its own, then see the place freed.
+    let began = Instant::now();
+    while sys::is_alive(root_id) && began.elapsed() < Duration::from_secs(30) {
+        sleep(Duration::from_millis(100));
+    }
+    let status = Command::new(pace)
+        .env("PACE_DIR", &state)
+        .arg("status")
+        .output()
+        .unwrap();
+    say(
+        "kill-tree",
+        format_args!(
+            "once the root ended (or 30s passed): root alive {}, status says: {}",
+            sys::is_alive(root_id),
+            String::from_utf8_lossy(&status.stdout)
+                .lines()
+                .last()
+                .unwrap_or("")
+        ),
+    );
+    let _ = fs::remove_dir_all(dir);
+}

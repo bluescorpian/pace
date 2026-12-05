@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      # Installs the toolchain rust-toolchain.toml pins.
+      - run: rustup toolchain install
+
+      - if: runner.os == 'Linux'
+        run: cargo fmt --check
+
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
+      - run: cargo test --locked
+
+      - run: cargo build --locked --all-targets
+
+      # Slice 1's probes: they report, they do not fail the build. Read their
+      # output beside the OS's own memory figures below.
+      - name: Probes
+        run: |
+          exe=""
+          if [ "$RUNNER_OS" = Windows ]; then exe=.exe; fi
+          "target/debug/examples/probe$exe" all "target/debug/pace$exe"
+
+      - name: OS memory figures (Linux)
+        if: runner.os == 'Linux'
+        run: grep -E '^(MemTotal|MemAvailable|MemFree|Cached):' /proc/meminfo
+
+      - name: OS memory figures (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          sysctl hw.memsize hw.pagesize kern.memorystatus_level
+          vm_stat
+          memory_pressure -Q || memory_pressure | tail -n 1
+
+      - name: OS memory figures (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Get-CimInstance Win32_OperatingSystem | Select-Object TotalVisibleMemorySize, FreePhysicalMemory

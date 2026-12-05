@@ -1,0 +1,16 @@
+#!/bin/sh
+# The done gate: formatting, lints (warnings denied) for this host and,
+# without linking, for the other CI operating systems, then the tests and
+# the CI workflow's lint. Run it in the dev shell: nix develop -c scripts/gate
+set -eu
+cd "$(dirname "$0")/.."
+
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+# The cross targets rust-toolchain.toml installs. Type-checking and linting
+# need only their std, so Windows and macOS errors surface here, not in CI.
+for target in x86_64-pc-windows-msvc aarch64-apple-darwin; do
+    cargo clippy --locked --all-targets --target "$target" -- -D warnings
+done
+cargo test --locked
+actionlint
