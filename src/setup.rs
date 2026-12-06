@@ -2,7 +2,10 @@
 //! commands under pace (decision 31).
 //!
 //! Claude Code gets the plugin, which wraps the commands itself, so it gets
-//! no rule. The other harnesses get the rule in `setup/rule.md`, the one copy
+//! no rule. Amp gets pace's plugin (decision 34) and the rule as well, since
+//! the plugin is off until the user turns it on, and stands down beside
+//! another plugin that handles tool calls.
+//! The other harnesses get the rule in `setup/rule.md`, the one copy
 //! of it, in their global instructions file: as a marker-fenced block in a
 //! file the user may also write in ([`block`]), or as a file of pace's own
 //! where the harness loads every file in a directory. A harness counts as
@@ -36,6 +39,9 @@ what was done, skipped and why, or not found.
                  keeps the rule in a marked block in the harness's global
                  instructions file (for Gemini CLI, GEMINI.md: a name set
                  by its context.fileName setting is not followed)
+  Amp plugin     writes pace's plugin to plugins/pace/ in Amp's config
+                 directory, replacing an older version's; it is off until
+                 pace.enabled is set to true in Amp's settings
   Kiro, Roo Code writes the rule to pace.md in the harness's rules directory
   Cursor         says how to paste the rule into its settings
 
@@ -45,8 +51,9 @@ the file as it is.
 
 Options:
   --print        print the rule on stdout and change nothing
-  --remove       take the rule out of every file above; says how to
-                 uninstall the Claude Code plugin rather than doing it
+  --remove       take the rule out of every file above and delete pace's
+                 Amp plugin; says how to uninstall the Claude Code plugin
+                 rather than doing it
   --dry-run      say what would be done and change nothing
   -h, --help     show this help
 ";
@@ -140,6 +147,7 @@ pub fn setup(parsed: Result<Opts, String>) -> ExitCode {
         };
         report.line(name, outcome);
     }
+    report.line("Amp plugin", amp_plugin(home.as_deref(), remove, dry_run));
     report.line("Cursor", cursor(home.as_deref(), remove));
     if report.failed > 0 {
         ExitCode::FAILURE
@@ -396,7 +404,7 @@ fn targets(home: Option<&Path>) -> Vec<Result<Target, &'static str>> {
             .unwrap_or_else(|| home.join(".config"))
             .join("opencode")
     });
-    let amp = home.join(".config").join("amp");
+    let amp = amp_config(home);
     let junie = home.join(".junie");
     let kiro = home.join(".kiro");
     let roo = home.join(".roo");
@@ -593,6 +601,175 @@ fn unwire(target: &Target, dry_run: bool) -> Outcome {
             changed.join("; "),
             skipped.join("; ")
         )),
+    }
+}
+
+/// pace's Amp plugin (decision 34): a directory plugin whose entry imports
+/// the line rules, which come from the Claude Code plugin's file so that
+/// both plugins wrap the same lines. Shipped in the binary, so the plugin
+/// is the installed version's. Written in this order: `line.ts` before the
+/// entry that imports it.
+const AMP_PLUGIN: [(&str, &str); 2] = [
+    ("line.ts", include_str!("../claude-code/hooks/line.ts")),
+    ("index.ts", include_str!("../amp/index.ts")),
+];
+
+/// A line of the entry that marks the plugin directory as pace's, so that
+/// setup never replaces or deletes a plugin of the user's named `pace`.
+const AMP_MARK: &str = "// pace's Amp adapter";
+
+/// Amp's config directory, `~/.config/amp` on every OS, where it keeps its
+/// settings and reads the user's `AGENTS.md`
+/// (https://ampcode.com/docs/cli/settings,
+/// https://ampcode.com/docs/customize/agents-md): neither page follows
+/// `XDG_CONFIG_HOME`, unlike plugins ([`amp_plugin`]). Amp counts as present
+/// when it exists, for the rule and the plugin alike, so the two never
+/// disagree on whether Amp is here.
+fn amp_config(home: &Path) -> PathBuf {
+    home.join(".config").join("amp")
+}
+
+/// Ends the Amp plugin's report line: it is off until the user turns it on.
+const AMP_OFF: &str = "; it stays off until you set \"pace.enabled\": true in Amp's \
+     settings, which you should do only once no personal or workspace plugin of \
+     yours judges shell commands";
+
+/// Installs, updates or (with `remove`) deletes pace's Amp plugin in the
+/// system plugin location, which is `$XDG_CONFIG_HOME/amp/plugins`, else
+/// `~/.config/amp/plugins` on every OS
+/// (https://ampcode.com/docs/customize/plugins, "Plugin Locations and
+/// Precedence"), when Amp is present ([`amp_config`]). The plugin acts only
+/// once the user sets `pace.enabled` (decision 34), so the report says so.
+fn amp_plugin(home: Option<&Path>, remove: bool, dry_run: bool) -> Outcome {
+    let Some(home) = home else {
+        return Outcome::Failed("cannot find your home directory".into());
+    };
+    let amp = amp_config(home);
+    if !amp.is_dir() {
+        return Outcome::Absent(format!("not found (no {})", amp.display()));
+    }
+    let config = env_dir("XDG_CONFIG_HOME")
+        .unwrap_or_else(|| home.join(".config"))
+        .join("amp");
+    let dir = config.join("plugins").join(PLUGIN);
+    let shown = dir.display();
+    if let Some(foreign) = amp_foreign(&dir) {
+        return Outcome::Skipped(format!(
+            "{shown} holds {foreign}, which pace did not write; left alone"
+        ));
+    }
+    let files: Vec<(PathBuf, &str)> = AMP_PLUGIN
+        .iter()
+        .map(|(name, text)| (dir.join(name), *text))
+        .collect();
+    let mut old = vec![];
+    for (file, _) in &files {
+        match read(file) {
+            Ok(text) => old.push(text),
+            Err(err) => return Outcome::Failed(err),
+        }
+    }
+    let present = old.iter().any(Option::is_some);
+    if remove {
+        return amp_unplug(&dir, &files, present, dry_run);
+    }
+    if cfg!(windows) {
+        return Outcome::Skipped(
+            "the plugin's line rules are for a POSIX shell, and which shell Amp \
+             runs on Windows is not documented"
+                .into(),
+        );
+    }
+    let stale: Vec<&(PathBuf, &str)> = files
+        .iter()
+        .zip(&old)
+        .filter(|((_, text), old)| old.as_deref() != Some(*text))
+        .map(|(file, _)| file)
+        .collect();
+    if stale.is_empty() {
+        return Outcome::Unchanged(format!(
+            "{shown} already has this version's plugin{AMP_OFF}"
+        ));
+    }
+    if let Some((file, _)) = stale.iter().find(|(file, _)| read_only(file)) {
+        return Outcome::Skipped(format!(
+            "{} is read-only, so something else manages it (a Nix store or \
+             dotfiles link, say); leave the plugin to it",
+            file.display()
+        ));
+    }
+    let done = if present { "updated" } else { "installed" };
+    if dry_run {
+        return Outcome::Done(format!("would have {done} the plugin in {shown}{AMP_OFF}"));
+    }
+    let written = fs::create_dir_all(&dir)
+        .and_then(|()| stale.iter().try_for_each(|(file, text)| write(file, text)));
+    match written {
+        Ok(()) => Outcome::Done(format!("{done} the plugin in {shown}{AMP_OFF}")),
+        Err(err) => Outcome::Failed(format!("cannot write the plugin in {shown}: {err}")),
+    }
+}
+
+/// What in `dir` shows it is not pace's plugin directory, if anything: a
+/// file pace does not write there, or an entry that does not start with
+/// [`AMP_MARK`].
+fn amp_foreign(dir: &Path) -> Option<String> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+        Err(err) => return Some(format!("an entry that cannot be listed ({err})")),
+    };
+    for entry in entries {
+        let name = match entry {
+            Ok(entry) => entry.file_name(),
+            Err(err) => return Some(format!("an entry that cannot be listed ({err})")),
+        };
+        if !AMP_PLUGIN.iter().any(|(own, _)| name == *own) {
+            return Some(format!("`{}`", name.to_string_lossy()));
+        }
+    }
+    match read(&dir.join("index.ts")) {
+        Ok(Some(entry)) if !entry.starts_with(AMP_MARK) => {
+            Some("an index.ts without pace's mark".into())
+        }
+        Ok(_) => None,
+        Err(err) => Some(err),
+    }
+}
+
+/// Deletes pace's Amp plugin: its files, then its directory. A directory
+/// that is a link is left alone, as a read-only file is: something else,
+/// a dotfiles repository say, manages it, and deleting through the link
+/// would empty the directory it points to.
+fn amp_unplug(dir: &Path, files: &[(PathBuf, &str)], present: bool, dry_run: bool) -> Outcome {
+    let shown = dir.display();
+    if !present && !dir.exists() {
+        return Outcome::Unchanged("no plugin to remove".into());
+    }
+    if fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Outcome::Skipped(format!(
+            "{shown} is a link, so something else manages it (a dotfiles \
+             repository, say); remove the plugin where it is managed"
+        ));
+    }
+    if let Some((file, _)) = files.iter().find(|(file, _)| read_only(file)) {
+        return Outcome::Skipped(format!(
+            "{} is read-only, so something else manages it (a Nix store or \
+             dotfiles link, say); remove the plugin where it is managed",
+            file.display()
+        ));
+    }
+    if dry_run {
+        return Outcome::Done(format!("would delete {shown}"));
+    }
+    let deleted = files
+        .iter()
+        .filter(|(file, _)| file.exists())
+        .try_for_each(|(file, _)| fs::remove_file(file))
+        .and_then(|()| fs::remove_dir(dir));
+    match deleted {
+        Ok(()) => Outcome::Done(format!("deleted {shown}")),
+        Err(err) => Outcome::Failed(format!("cannot delete {shown}: {err}")),
     }
 }
 

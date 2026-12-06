@@ -34,6 +34,23 @@ mod installed (`claude-code/README.md`):
   Bash call, wrapped or not. Check both.
 - A wrapped command passing the Bash tool timeout: does it move to the
   background, and do Ctrl+B and the task row attach to the visible call?
+- The binary fetch (decision 33), once a public release exists: a session
+  with no pace fetches `v<version>` and wraps later commands; GitHub's
+  redirect to its asset host; a second session reusing it; extraction on
+  macOS and Windows. `register.ts`'s fetch path has no automated test,
+  only a scratch harness run by hand.
+
+## Live check of the Amp plugin
+
+Written from Amp's docs and run only under Node against a stand-in API
+(`amp/index.ts`, decision 34). Unchecked, needing Amp: that a directory
+plugin in the system location loads and imports `./line.ts`; the shell
+tool's name and the input field holding the command; that `modify` runs
+the rewritten line in the call's own directory, for a `Task` subagent
+too; Bun's `node:` modules and `import.meta.url` as used; that
+`pace.enabled` in `settings.json` reaches `amp.configuration` under that
+key, and that a `tool.call` handler's `unsubscribe` takes effect; and what
+`amp plugins list` shows, which might let the plugin see hosted plugins.
 
 ## Release v0.1.0
 
@@ -56,16 +73,17 @@ writes to `~/.codex` and the like.
 ## Agent-first packaging
 
 Evidence: `docs/design/research/distribution.md`. The README now leads
-with a paste-in setup prompt that ends in `pace setup`; these would make
-that setup one step and enforced. Each needs the repo public to help
-anyone else.
+with a paste-in setup prompt that ends in `pace setup`. What is left to
+make adoption easier:
 
-- **One-step Claude Code install**: the plugin fetches the release binary
-  into `${CLAUDE_PLUGIN_DATA}` on first use (or ships it in `bin/`), so
-  installing the plugin is the whole setup.
-- **Rewriting hooks beyond Claude Code**: Codex, Gemini CLI, Copilot CLI
-  and Amp document shell-call rewriting; one adapter each around
-  `hooks/line.ts`'s rules. OpenCode's is reported broken, Cursor's unread.
+- **Copilot CLI: live-test whether `modifiedArgs` is judged before or
+  after approval** (`docs/design/research/distribution.md` 8). After
+  approval, it can take an adapter like Amp's (decision 34); before, it
+  keeps the rule only.
+- **Codex/Gemini: harness-scoped PATH shims, untested idea** (research
+  8): a directory of shims on the harness's own PATH (Codex's
+  `shell_environment_policy`) that run matching argv under pace, leaving
+  approval on the typed command.
 - **A Homebrew tap**, beside `install.sh` and the cargo-binstall metadata.
 - **Differentiation**: diff pace's features against the dozen neighbours
   in the research file before the README claims what they lack.

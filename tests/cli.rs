@@ -1600,8 +1600,19 @@ const RULE: &str = include_str!("../src/setup/rule.md");
 /// A home with no harnesses, and a setup command confined to it.
 #[cfg(unix)]
 fn setup_home(name: &str, claude_status: i32) -> (PathBuf, Command) {
-    use std::os::unix::fs::PermissionsExt;
     let root = scratch(name);
+    setup_home_in(root, claude_status)
+}
+
+/// A fresh setup command over a home [`setup_home`] already made.
+#[cfg(unix)]
+fn setup_home_keep(root: &Path) -> (PathBuf, Command) {
+    setup_home_in(root.to_owned(), 0)
+}
+
+#[cfg(unix)]
+fn setup_home_in(root: PathBuf, claude_status: i32) -> (PathBuf, Command) {
+    use std::os::unix::fs::PermissionsExt;
     let home = root.join("home");
     let bin = root.join("bin");
     std::fs::create_dir_all(&home).unwrap();
@@ -1666,8 +1677,8 @@ fn setup_wires_each_present_harness_once_and_leaves_the_rest_of_its_file() {
     let out = run(&mut cmd);
     assert!(out.status.success(), "{}", text(&out.stderr));
     let stdout = text(&out.stdout);
-    // pace state, Claude Code, eight file harnesses, Cursor.
-    assert_eq!(stdout.lines().count(), 11, "{stdout}");
+    // pace state, Claude Code, Amp plugin, eight file harnesses, Cursor.
+    assert_eq!(stdout.lines().count(), 12, "{stdout}");
     assert!(root.join("state").is_dir());
     assert_eq!(
         read(&root.join("claude.log")),
@@ -1899,4 +1910,89 @@ fn setup_into_codex_override_takes_a_stale_block_out_of_agents_md() {
     std::fs::write(codex.join("AGENTS.override.md"), "over\n").unwrap();
     assert!(run(&mut cmd).status.success());
     assert!(!codex.join("AGENTS.md").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_installs_updates_and_removes_pace_amp_plugin_and_leaves_a_foreign_one() {
+    const INDEX: &str = include_str!("../amp/index.ts");
+    const LINE: &str = include_str!("../claude-code/hooks/line.ts");
+    let (root, mut cmd) = setup_home("setup-amp-plugin", 0);
+    let plugin = root.join("xdg/amp/plugins/pace");
+    // Amp is found by ~/.config/amp alone; the plugin goes under XDG.
+    std::fs::create_dir_all(root.join("home/.config/amp")).unwrap();
+    std::fs::create_dir_all(root.join("xdg/amp")).unwrap();
+
+    let out = run(cmd.arg("--dry-run"));
+    assert!(out.status.success());
+    assert!(!plugin.exists());
+
+    let (_, mut cmd) = setup_home_keep(&root);
+    let out = run(&mut cmd);
+    assert!(out.status.success());
+    // The plugin is installed off, and the line says how to turn it on.
+    assert!(
+        text(&out.stdout)
+            .lines()
+            .any(|l| l.starts_with("Amp plugin: installed") && l.contains("\"pace.enabled\": true")),
+        "{}",
+        text(&out.stdout)
+    );
+    assert_eq!(read(&plugin.join("index.ts")), INDEX);
+    assert_eq!(read(&plugin.join("line.ts")), LINE);
+
+    // An older version's file is replaced.
+    std::fs::write(plugin.join("line.ts"), "// old\n").unwrap();
+    assert!(run(&mut cmd).status.success());
+    assert_eq!(read(&plugin.join("line.ts")), LINE);
+
+    let out = run(cmd.arg("--remove"));
+    assert!(out.status.success(), "{}", text(&out.stdout));
+    assert!(!plugin.exists());
+    assert!(root.join("xdg/amp/plugins").is_dir());
+
+    // A plugin of the user's own named pace is neither replaced nor removed.
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(plugin.join("index.ts"), "// mine\n").unwrap();
+    for args in [&[][..], &["--remove"][..]] {
+        let (_, mut cmd) = setup_home_keep(&root);
+        let out = run(cmd.args(args));
+        assert!(out.status.success(), "{}", text(&out.stdout));
+        assert!(
+            text(&out.stdout)
+                .lines()
+                .any(|l| l.starts_with("Amp plugin: skipped:")),
+            "{}",
+            text(&out.stdout)
+        );
+        assert_eq!(read(&plugin.join("index.ts")), "// mine\n");
+        assert!(!plugin.join("line.ts").exists());
+    }
+
+    // --remove on a plugins/pace that links elsewhere (a dotfiles repo, say)
+    // leaves the link and what it points at.
+    std::fs::remove_dir_all(&plugin).unwrap();
+    let elsewhere = root.join("dotfiles/pace");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("index.ts"), INDEX).unwrap();
+    std::fs::write(elsewhere.join("line.ts"), LINE).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &plugin).unwrap();
+    let (_, mut cmd) = setup_home_keep(&root);
+    let out = run(cmd.arg("--remove"));
+    assert!(out.status.success(), "{}", text(&out.stdout));
+    assert!(
+        text(&out.stdout)
+            .lines()
+            .any(|l| l.starts_with("Amp plugin: skipped:")),
+        "{}",
+        text(&out.stdout)
+    );
+    assert!(
+        std::fs::symlink_metadata(&plugin)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(read(&elsewhere.join("index.ts")), INDEX);
+    assert_eq!(read(&elsewhere.join("line.ts")), LINE);
 }
