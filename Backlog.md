@@ -23,22 +23,13 @@ pace's own history of real runs, so it needs real usage first, and is
 agreed with Harry before it runs. Desktop only, never the laptop. Blocked
 on the item above.
 
-## Live check of the Claude Code mod in an interactive session
+## Live check of the plugin's binary fetch
 
-Headless probes passed. Unchecked, needing an interactive session with the
-mod installed (`claude-code/README.md`):
-
-- Esc on a wrapped command: `$.tool.call` takes no abort signal, so pace
-  and its child may keep running and holding their place.
-- Live output: a `tool.run` hook matching Bash may turn it off for every
-  Bash call, wrapped or not. Check both.
-- A wrapped command passing the Bash tool timeout: does it move to the
-  background, and do Ctrl+B and the task row attach to the visible call?
-- The binary fetch (decision 33), once a public release exists: a session
-  with no pace fetches `v<version>` and wraps later commands; GitHub's
-  redirect to its asset host; a second session reusing it; extraction on
-  macOS and Windows. `register.ts`'s fetch path has no automated test,
-  only a scratch harness run by hand.
+The binary fetch (decision 33), once a public release exists: a session
+with no pace fetches `v<version>` and wraps later commands; GitHub's
+redirect to its asset host; a second session reusing it; extraction on
+macOS and Windows. `register.ts`'s fetch path has no automated test, only
+a scratch harness run by hand.
 
 ## Live check of the Amp plugin
 
@@ -88,6 +79,11 @@ make adoption easier:
   in the research file before the README claims what they lack.
 
 ## Unverified paths
+
+- Tests leak processes when an assertion fails: `tests/cli.rs`'s
+  holder jobs (`sh -c '... while [ ! -f a.release ]'` under `pace`) wait
+  forever if the test panics before releasing them; 27 were found after
+  the test-writers' deliberate breaks. The helper should kill them on drop.
 
 - Shared `PACE_DIR` across two accounts: the Linux steps in `docs/usage.md`
   (Two accounts on one machine) come from reading the code and have not

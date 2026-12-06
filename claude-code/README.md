@@ -33,8 +33,8 @@ It acts only once a call has been allowed:
 
 This holds for the main agent, subagents and background commands. A queued
 command prints `pace:` lines on stderr telling the agent it is waiting and
-must not be run again. The agent may see pace's path in a background
-command's notice; that is the mod, not something to undo.
+must not be run again. The agent sees pace's path in a background
+command's notices; that is the mod, not something to undo.
 
 If pace cannot be found, or anything in the mod fails before the command
 starts, the command runs as typed, unqueued.
@@ -118,20 +118,25 @@ Set in `/config`, or under `pluginConfigs.pace.options` in settings:
 - `binary`: pace's absolute path. Empty: the first `pace` on `PATH`, else
   the binary the mod fetches (Finding pace, above).
 
-## Limitations
+## Behaviour in a live session
 
-Not yet checked in a live interactive session:
+Checked in an interactive Claude Code 2.1.334 session on Linux, with the
+plugin installed and a wrapped `npm test` approved by an allow rule:
 
-- **Esc** may not stop a wrapped command: the mod runs it through a call
-  that takes no abort signal, so pace and the command may keep running,
-  and keep their place in the queue, after you interrupt. `pace status`
-  shows them; stop them there by their process id if needed.
-- **Live output** may not show while a wrapped command runs, and Claude
-  Code may turn it off for every Bash call while the mod is loaded. The
-  output arrives when the command ends.
-- **Moving a long command to the background** (the Bash timeout, or
-  Ctrl+B) may not work for a wrapped command, whose shell task belongs to
-  the mod's inner call rather than the agent's.
+- **Esc** stops a wrapped command as it stops any other: pace and the
+  command get SIGTERM, the run is recorded as ended by signal 15, and the
+  queue is left empty.
+- **Output** shows only when a wrapped command ends; an unwrapped call
+  shows its live line count. Other Bash calls are unaffected by the mod.
+  The exit status reaches the agent as for any call (`Exit code 3`, the
+  call marked failed).
+- **Backgrounding** works: Ctrl+B twice, or passing the Bash tool's
+  timeout, moves a wrapped command to a background task that keeps
+  running, whose output file fills live, and that TaskStop ends (SIGTERM
+  again).
+- **Queueing**: a wrapped command that waits shows nothing until it
+  starts and ends; the agent then reads pace's queued line, with its
+  reason, and does not run the command again.
 
 ## Turning it off
 

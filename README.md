@@ -63,9 +63,9 @@ first time it needs one.
 Claude Code still decides which Bash calls run (your permission rules,
 your answer to its prompt, or auto mode); pace never approves anything.
 Once a call is approved, the plugin runs it under pace if it is a single
-heavy command such as `pnpm test`; compound lines run as typed. Known
-limit: pressing Esc to interrupt Claude may leave pace and the command
-running; `pace status` shows them
+heavy command such as `pnpm test`; compound lines run as typed. One
+difference from an unwrapped call: its output shows only when it ends, or
+live in the task's output file once backgrounded
 ([what it wraps, options, limits](claude-code/README.md)).
 
 **Every other harness**, or to have `pace` in your own terminal: install
