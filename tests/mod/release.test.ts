@@ -2,7 +2,7 @@
 // The archive names are the ones .github/workflows/release.yml builds.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { archiveName, binaryName, isVersion, parseChecksum, releaseUrl } from '../../claude-code/hooks/release.ts'
+import { archiveName, binaryName, isOlderVersion, isVersion, parseChecksum, releaseUrl } from '../../claude-code/hooks/release.ts'
 
 test('each built target maps to the archive the release workflow names', () => {
   assert.equal(archiveName('linux', 'x86_64\n'), 'pace-x86_64-unknown-linux-musl.tar.gz')
@@ -51,4 +51,25 @@ test('the fetched binary must print exactly pace <version>', () => {
   assert.equal(isVersion('pace 0.3.10', '0.3.1'), false)
   assert.equal(isVersion('pace 0.3.1-dev', '0.3.1'), false)
   assert.equal(isVersion('not pace 0.3.1', '0.3.1'), false)
+})
+
+// Folders of older versions are deleted: a wrong true deletes a binary a
+// newer session may be running.
+test('only a strictly lower semver counts as older', () => {
+  assert.equal(isOlderVersion('0.3.0', '0.3.1'), true)
+  assert.equal(isOlderVersion('0.9.0', '0.10.0'), true)
+  assert.equal(isOlderVersion('1.0.0-rc.1', '1.0.0'), true)
+  assert.equal(isOlderVersion('1.0.0-alpha.2', '1.0.0-alpha.10'), true)
+  assert.equal(isOlderVersion('0.3.1', '0.3.1'), false)
+  assert.equal(isOlderVersion('0.3.1+build', '0.3.1'), false)
+  assert.equal(isOlderVersion('0.3.2', '0.3.1'), false)
+  assert.equal(isOlderVersion('0.10.0', '0.9.0'), false)
+  assert.equal(isOlderVersion('1.0.0', '1.0.0-rc.1'), false)
+})
+
+test('a name that is not semver is never older', () => {
+  for (const other of ['v0.1.0', '00.1.0', '0.01.0', 'fetch-x', '0.1', '']) {
+    assert.equal(isOlderVersion(other, '9.9.9'), false, other)
+  }
+  assert.equal(isOlderVersion('0.1.0', 'fetch-x'), false)
 })
