@@ -45,11 +45,19 @@ mod installed (`claude-code/README.md`):
 
 Optional: macOS signing and notarisation.
 
+## Live check of `pace setup`
+
+Tested only against a fake `claude` in a scratch home, and only on
+Linux. Unchecked: the real `claude plugin install` output (and a re-run
+when the plugin is already installed), the Windows `claude.cmd` lookup,
+and an agent running `pace setup` inside its own sandbox, which may block
+writes to `~/.codex` and the like.
+
 ## Agent-first packaging
 
 Evidence: `docs/design/research/distribution.md`. The README now leads
 with a paste-in setup prompt that ends in `pace setup`; these would make
-that setup one step and enforced. All but the first need the repo public.
+that setup one step and enforced. All but `--json` need the repo public.
 
 - **One-step Claude Code install**: the plugin fetches the release binary
   into `${CLAUDE_PLUGIN_DATA}` on first use (or ships it in `bin/`), so
