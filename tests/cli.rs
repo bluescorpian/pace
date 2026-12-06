@@ -378,17 +378,18 @@ fn two_jobs_that_cannot_both_fit_run_in_turn() {
         assert_eq!(job["class"], "normal", "{doc}");
         assert_eq!(job["expected_mem"], 4 * GIB, "{doc}");
         assert!(job["arrived_ms"].as_u64().unwrap() <= doc["now_ms"].as_u64().unwrap());
-        assert_eq!(job["cwd"], work.to_str().unwrap(), "{doc}");
+        // The OS may spell the directory another way (a symlinked temp
+        // directory on macOS, 8.3 names on Windows): its own name is fixed.
+        let cwd = Path::new(job["cwd"].as_str().unwrap());
+        assert_eq!(cwd.file_name(), work.file_name(), "{doc}");
         assert!(job["command"].is_array(), "{doc}");
         assert!(job.get("started_ms").is_some() && job.get("measured_mem").is_some());
     }
     assert!(jobs_json[0]["started_ms"].is_u64(), "{doc}");
     assert!(jobs_json[1]["started_ms"].is_null(), "{doc}");
-    assert!(
-        jobs_json[1]["command"][2]
-            .as_str()
-            .unwrap()
-            .contains("b.ran"),
+    assert_eq!(
+        jobs_json[1]["command"],
+        serde_json::json!(shell(&touch("b.ran"))),
         "{doc}"
     );
     assert_eq!(doc["memory"]["total"], 16 * GIB, "{doc}");
