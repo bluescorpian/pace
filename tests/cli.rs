@@ -1460,3 +1460,196 @@ fn jobs_run_at_lowered_priority_unless_turned_off() {
     config(&dir, "lower_priority = false\n");
     assert_eq!(niceness(&mut pace(&dir, "6G/16G")), own);
 }
+
+// `pace setup`, against a private home: HOME, the harnesses' relocating
+// variables, PACE_DIR and PATH all point into the scratch directory, and
+// `claude` is a fake that logs its arguments.
+
+#[cfg(unix)]
+const RULE: &str = include_str!("../src/setup/rule.md");
+
+/// A home with no harnesses, and a setup command confined to it.
+#[cfg(unix)]
+fn setup_home(name: &str, claude_status: i32) -> (PathBuf, Command) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = scratch(name);
+    let home = root.join("home");
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    std::fs::write(
+        &claude,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\necho '[{{\"id\":\"pace@pace\"}}]'\nexit {claude_status}\n",
+            root.join("claude.log").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = Command::new(PACE);
+    cmd.arg("setup")
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", root.join("xdg"))
+        .env("CODEX_HOME", root.join("codex"))
+        .env("GEMINI_CLI_HOME", root.join("gemini-home"))
+        .env("COPILOT_HOME", root.join("copilot"))
+        .env_remove("OPENCODE_CONFIG_DIR")
+        .env("PACE_DIR", root.join("state"))
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()));
+    (root, cmd)
+}
+
+#[cfg(unix)]
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_wires_each_present_harness_once_and_leaves_the_rest_of_its_file() {
+    let (root, mut cmd) = setup_home("setup-wire", 0);
+    let home = root.join("home");
+    // Present: every harness but Cursor, Codex with an override file in CRLF,
+    // Amp with an older block between the user's lines, OpenCode without
+    // its AGENTS.md.
+    for dir in [
+        root.join("codex"),
+        root.join("gemini-home/.gemini"),
+        root.join("copilot"),
+        root.join("xdg/opencode"),
+        home.join(".config/amp"),
+        home.join(".junie"),
+        home.join(".kiro"),
+        home.join(".roo"),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let codex_override = root.join("codex/AGENTS.override.md");
+    std::fs::write(&codex_override, "# Mine\r\nkeep me\r\n").unwrap();
+    let amp = home.join(".config/amp/AGENTS.md");
+    std::fs::write(
+        &amp,
+        "before\n<!-- pace:begin old wording -->\nold rule\n<!-- pace:end -->\nafter\n",
+    )
+    .unwrap();
+
+    let out = run(&mut cmd);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    // pace state, Claude Code, eight file harnesses, Cursor.
+    assert_eq!(stdout.lines().count(), 11, "{stdout}");
+    assert!(root.join("state").is_dir());
+    assert_eq!(
+        read(&root.join("claude.log")),
+        "plugin install pace --marketplace bluescorpian/pace\n"
+    );
+
+    let first_rule_line = RULE.lines().next().unwrap();
+    let override_text = read(&codex_override);
+    assert!(
+        override_text.starts_with("# Mine\r\nkeep me\r\n"),
+        "{override_text:?}"
+    );
+    assert!(override_text.contains(&format!("\r\n{first_rule_line}\r\n")));
+    assert!(!override_text.replace("\r\n", "").contains('\n'));
+    assert!(!root.join("codex/AGENTS.md").exists());
+    for file in [
+        root.join("gemini-home/.gemini/GEMINI.md"),
+        root.join("copilot/copilot-instructions.md"),
+        home.join(".junie/AGENTS.md"),
+        home.join(".kiro/steering/pace.md"),
+        home.join(".roo/rules/pace.md"),
+    ] {
+        assert!(read(&file).contains(RULE.trim_end()), "{}", file.display());
+    }
+    let amp_text = read(&amp);
+    assert!(
+        amp_text.starts_with("before\n<!-- pace:begin"),
+        "{amp_text}"
+    );
+    assert!(
+        amp_text.ends_with("<!-- pace:end -->\nafter\n"),
+        "{amp_text}"
+    );
+    assert!(amp_text.contains(RULE.trim_end()) && !amp_text.contains("old rule"));
+    assert!(!root.join("xdg/opencode/AGENTS.md").exists());
+    assert!(
+        stdout.lines().any(|l| l.starts_with("OpenCode: skipped")),
+        "{stdout}"
+    );
+    // Absent harnesses' directories are not created.
+    for dir in [
+        ".codex",
+        ".gemini",
+        ".copilot",
+        ".cursor",
+        ".config/opencode",
+    ] {
+        assert!(!home.join(dir).exists(), "created {dir}");
+    }
+
+    // Again: every file byte for byte as it was.
+    let files = [
+        codex_override.clone(),
+        amp.clone(),
+        home.join(".junie/AGENTS.md"),
+    ];
+    let before: Vec<String> = files.iter().map(|f| read(f)).collect();
+    let out = run(&mut cmd);
+    assert!(out.status.success());
+    let after: Vec<String> = files.iter().map(|f| read(f)).collect();
+    assert_eq!(before, after);
+
+    // Remove: the user's text is back as it was, pace's own files are gone,
+    // and the plugin is only listed, not uninstalled.
+    let out = run(cmd.arg("--remove"));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(read(&codex_override), "# Mine\r\nkeep me\r\n");
+    assert_eq!(read(&amp), "before\nafter\n");
+    assert!(!home.join(".junie/AGENTS.md").exists());
+    assert!(!home.join(".kiro/steering/pace.md").exists());
+    assert!(!home.join(".roo/rules/pace.md").exists());
+    let log = read(&root.join("claude.log"));
+    assert!(!log.contains("uninstall"), "{log}");
+    assert!(text(&out.stdout).contains("claude plugin uninstall pace"));
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_print_and_dry_run_change_nothing_and_bad_flags_exit_2() {
+    let (root, mut cmd) = setup_home("setup-dry", 0);
+    let junie = root.join("home/.junie");
+    std::fs::create_dir_all(&junie).unwrap();
+
+    let out = run(Command::new(PACE)
+        .args(["setup", "--print"])
+        .envs(cmd.get_envs().filter_map(|(k, v)| Some((k, v?)))));
+    assert!(out.status.success());
+    assert_eq!(text(&out.stdout), RULE);
+
+    let out = run(cmd.arg("--dry-run"));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(!junie.join("AGENTS.md").exists());
+    assert!(!root.join("state").exists());
+    assert!(!root.join("claude.log").exists());
+
+    let out = run(Command::new(PACE).args(["setup", "--bogus"]));
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_reports_a_failed_plugin_install_and_wires_the_rest() {
+    let (root, mut cmd) = setup_home("setup-claude-fails", 1);
+    let junie = root.join("home/.junie");
+    std::fs::create_dir_all(&junie).unwrap();
+    let out = run(&mut cmd);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.lines().any(|l| l.starts_with("Claude Code: failed")),
+        "{stdout}"
+    );
+    assert!(read(&junie.join("AGENTS.md")).contains(RULE.trim_end()));
+}
