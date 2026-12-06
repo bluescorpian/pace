@@ -1,11 +1,11 @@
 # pace
 
-A machine-wide scheduler for heavy developer commands: test suites,
-typechecks, builds, lints. Put `pace` in front of a command and it starts
-as soon as the machine has the memory and CPU for it, queued by priority
-behind the other heavy commands running across your projects, worktrees
-and agent sessions. There is no daemon and no service; every copy of
-`pace` coordinates through one state directory.
+A machine-wide queue for the heavy commands your coding agents run: test
+suites, typechecks, builds, lints. Ten agents across five worktrees each
+start `pnpm test` at once, and the machine swaps until something is
+OOM-killed. pace starts each command once there is memory and CPU for it,
+and queues the rest by priority. One Rust binary, no daemon, Linux,
+macOS and Windows.
 
 ```sh
 pace pnpm test
@@ -13,9 +13,110 @@ pace --mem 6G cargo build --release
 pace status
 ```
 
-The command's exit status, stdin, stdout and stderr pass through untouched;
-pace writes only `pace:` lines on stderr. If scheduling itself fails, the
-command runs anyway (see [Troubleshooting](#troubleshooting)).
+A person at one terminal rarely needs this; they run one thing at a time.
+It is for setups where agents, subagents and parallel sessions run the
+commands.
+
+## Set up with your agent
+
+Paste this into your coding agent:
+
+```text
+Install pace, a machine-wide queue for heavy dev commands, from
+https://github.com/bluescorpian/pace, following its README:
+1. Install the binary per the Install section, picking the archive for
+   this OS and CPU (`uname -m`). If release downloads fail with 404, the
+   repository is private: use the `gh release download` route it gives.
+2. Make sure `pace --version` prints `pace <version>` from your own shell
+   tool, not only from a login shell; fix PATH if it does not.
+3. If your shell runs in a sandbox, create pace's state directory and
+   allow writes to it (Settings and state section).
+4. If you are Claude Code, install the plugin:
+   `claude plugin install pace --marketplace bluescorpian/pace`.
+   Otherwise add the "Rule for agents" block to my global agent
+   instructions file (AGENTS.md or this harness's equivalent).
+Then tell me what you installed, where, and anything you could not do.
+```
+
+In Claude Code the plugin does the rest: once Claude Code has approved a
+Bash call, from any session or subagent, the plugin runs it under pace if
+it is one heavy command (a test, typecheck, lint or build from its
+pattern list), optionally after `cd DIR &&` or `timeout`, with pipes and
+redirections allowed. No rule for the agent to remember. Compound lines
+(`a && b`, `CI=1 cmd`, `bash -c`) run as typed. Its rules, options and
+known limits, including that Esc may not stop a wrapped command, are in
+[claude-code/README.md](claude-code/README.md). Other harnesses rely on
+the rule below, or on [repo shims](#repo-shims) around a repository's
+heavy steps.
+
+| Harness | How commands reach pace |
+| ------- | ----------------------- |
+| Claude Code | The [plugin](claude-code/README.md) rewrites approved heavy Bash calls |
+| Codex, Gemini CLI, Copilot CLI, Cursor, OpenCode, Amp, others | The rule below in AGENTS.md (or the harness's file); repo shims |
+| Scripts, CI, a person | `pace COMMAND`, or repo shims |
+
+## Rule for agents
+
+For harnesses without the plugin, put this in the global agent
+instructions file (`~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, and so on):
+
+```markdown
+## Heavy commands
+
+Run test suites, typechecks, builds and lints under pace when it is
+installed (`pace --version`): `pace pnpm test`, `pace cargo build`. Wrap
+the single heavy step, not a script that runs several. A `pace: queued as
+job N` line means it is waiting for memory and starts by itself: do not
+run it again, kill it, or poll `pace status`. Exit status 124 after
+`pace: job N was stopped at its runtime limit` means pace stopped it;
+re-run with `--timeout 0` only if a long run is expected. Time in the
+queue counts toward your own command timeout: give heavy commands a long
+one, or run them in the background.
+```
+
+## What an agent sees
+
+- The command's exit status, stdin, stdout and stderr pass through
+  untouched. pace adds only `pace:` lines on stderr: that a job is queued
+  and why (`pace: queued as job 12: ... It starts by itself; do not run
+  this command again.`), that it is still queued, that it started.
+- The command runs at lowered priority (nice 10 on Linux and macOS,
+  below normal on Windows), with `PACE_CORES` and a few tools' own
+  parallelism variables (`CARGO_BUILD_JOBS`, `GOMAXPROCS` and others in
+  `src/cpu.rs`) set to its booked cores, unless already set.
+- Exit status 124 means pace stopped the command at its runtime limit,
+  learned from its recorded runs; the `pace:` line before it says how to
+  raise it.
+- If scheduling itself fails, the command runs anyway with a
+  `pace: warning:` line (see [Troubleshooting](#troubleshooting)).
+- A `pace` inside a command already running under pace runs at once,
+  inside the outer job's place.
+- `PACE=0` turns it all off: pace, the shims and the plugin run commands
+  as typed.
+
+## How it decides
+
+Not a fixed number of slots: a slot count either wastes a large machine
+or overloads it with one big build.
+
+- **Memory from history.** Each command's need is learned from the peaks
+  of its recorded runs, looked up by directory, repository, then program;
+  a command never seen gets a default (4G) or `--mem`.
+- **CPU.** Each job is booked cores from its recorded use, told that
+  count through `PACE_CORES` and the tools' own variables (Cargo's, Go's,
+  nextest's and others), and run at lowered priority.
+- **Order.** Priority classes (urgent, normal, bulk), then shortest
+  first, with aging so nothing starves; `pace bump` moves a job up.
+- **Guards.** On Linux, memory pressure (PSI) holds new starts while
+  available memory is also low, and commands never seen before start at
+  least 15 seconds apart. A job with nothing else running is held at
+  most 5 minutes, then starts with a warning.
+- **Limits.** A run past 5 times its command's longest recorded success
+  (at least 10 minutes; 3 hours for a command never seen) is stopped, so
+  a hung test does not hold its place forever.
+
+Why each of these went the way it did, and what was rejected:
+[docs/design/README.md](docs/design/README.md).
 
 ## Install
 
@@ -107,9 +208,9 @@ pace init node scripts/      # a module for a Node gate script
 Then run the step as `scripts/pace.sh pnpm test`. `pace init --help` has
 the details.
 
-## Claude Code
+## Claude Code plugin
 
-The `claude-code/` folder is a Claude Code mod that runs the heavy Bash
+The `claude-code/` folder is a Claude Code plugin that runs the heavy Bash
 commands agents and subagents type under pace, once Claude Code has
 allowed them as typed. Install it from this repository:
 
@@ -128,7 +229,7 @@ All state is one directory: `PACE_DIR` if set, otherwise `pace` under
 Support` on macOS, and `%LOCALAPPDATA%` on Windows. Pace creates it on
 first use, readable only by you on Linux and macOS, since recorded command
 lines can carry secrets. A sandboxed agent needs the directory created
-beforehand and allow-listed (see the mod's README).
+beforehand and allow-listed (for Claude Code, see the plugin's README).
 
 Settings go in `config.toml` in that directory. Every one is documented,
 with its default and the reason for it, in
@@ -158,7 +259,7 @@ be read and is estimated as never seen.
 ## Turning it off
 
 `PACE=0` in the environment makes pace run commands directly, unscheduled,
-and makes the repo shims and the Claude Code mod leave commands alone.
+and makes the repo shims and the Claude Code plugin leave commands alone.
 
 ## Troubleshooting
 
@@ -170,7 +271,7 @@ and makes the repo shims and the Claude Code mod leave commands alone.
   allow-listed or did not exist when the sandbox started.
 - **Nothing ever queues, and `pace history` is empty**: commands are not
   reaching pace. Check `PACE` is not `0`, that `pace` is on the `PATH`
-  the shim or mod sees, and, for the mod, its README.
+  the shim or plugin sees, and, for the plugin, its README.
 - **A command was stopped with exit status 124**: it passed its runtime
   limit. Pass `--timeout` (`0` for none).
 - **`pace status` lists a job nobody is running**: its wrapper was killed
