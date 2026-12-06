@@ -57,7 +57,8 @@ writes to `~/.codex` and the like.
 
 Evidence: `docs/design/research/distribution.md`. The README now leads
 with a paste-in setup prompt that ends in `pace setup`; these would make
-that setup one step and enforced. All but `--json` need the repo public.
+that setup one step and enforced. Each needs the repo public to help
+anyone else.
 
 - **One-step Claude Code install**: the plugin fetches the release binary
   into `${CLAUDE_PLUGIN_DATA}` on first use (or ships it in `bin/`), so
@@ -66,8 +67,6 @@ that setup one step and enforced. All but `--json` need the repo public.
   and Amp document shell-call rewriting; one adapter each around
   `hooks/line.ts`'s rules. OpenCode's is reported broken, Cursor's unread.
 - **A Homebrew tap**, beside `install.sh` and the cargo-binstall metadata.
-- **`--json` for `status`, `why` and `history`**, so an agent reads the
-  queue without parsing text.
 - **Differentiation**: diff pace's features against the dozen neighbours
   in the research file before the README claims what they lack.
 
