@@ -85,19 +85,26 @@ fn eol(text: &str) -> &'static str {
 }
 
 /// The bytes of the first block, from the start of its begin line to the end
-/// of its end line, terminator included. A begin line without an end line
-/// after it is an error, so that a hand-edited block is not half replaced.
+/// of its end line, terminator included. A marker counts only as a whole
+/// line of its own, outside fenced code, so that a file quoting the markers
+/// (this tool's docs, say) is not cut at the quote. A begin line without an
+/// end line after it is an error, so that a hand-edited block is not half
+/// replaced.
 fn find(text: &str) -> Result<Option<Range<usize>>, String> {
     let mut start = None;
+    let mut fence = None;
     let mut at = 0;
     for line in text.split_inclusive('\n') {
-        let trimmed = line.trim();
-        match start {
-            None if trimmed.starts_with(BEGIN) => start = Some(at),
-            Some(start) if trimmed.starts_with(END) => {
-                return Ok(Some(start..at + line.len()));
+        let content = line.trim_end();
+        fence = fenced_after(fence, content);
+        if fence.is_none() {
+            match start {
+                None if is_marker(content, BEGIN) => start = Some(at),
+                Some(start) if is_marker(content, END) => {
+                    return Ok(Some(start..at + line.len()));
+                }
+                _ => {}
             }
-            _ => {}
         }
         at += line.len();
     }
@@ -106,5 +113,38 @@ fn find(text: &str) -> Result<Option<Range<usize>>, String> {
             "it has a `{BEGIN}` line with no `{END}` line after it; fix the file by hand"
         )),
         None => Ok(None),
+    }
+}
+
+/// Whether `line` is the marker starting `prefix`: the prefix, then `:`, a
+/// space or the comment's close, with the line ending in the close.
+fn is_marker(line: &str, prefix: &str) -> bool {
+    line.strip_prefix(prefix).is_some_and(|rest| {
+        (rest.starts_with([':', ' ']) || rest.starts_with("-->")) && rest.ends_with("-->")
+    })
+}
+
+/// The open code fence after `line`, given the one open before it: its
+/// character and length, as CommonMark has it (three or more backticks or
+/// tildes, indented at most three spaces; closed by a run of the same
+/// character at least as long, with nothing after it).
+fn fenced_after(open: Option<(char, usize)>, line: &str) -> Option<(char, usize)> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    let body = &line[indent..];
+    let Some(ch) = body.chars().next().filter(|c| matches!(c, '`' | '~')) else {
+        return open;
+    };
+    let run = body.len() - body.trim_start_matches(ch).len();
+    if indent > 3 || run < 3 {
+        return open;
+    }
+    match open {
+        None => Some((ch, run)),
+        Some((open_ch, open_run))
+            if ch == open_ch && run >= open_run && body[run..].trim().is_empty() =>
+        {
+            None
+        }
+        Some(open) => Some(open),
     }
 }

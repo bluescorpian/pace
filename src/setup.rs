@@ -34,7 +34,8 @@ what was done, skipped and why, or not found.
   Claude Code    installs the pace plugin with `claude plugin install`
   Codex, Gemini CLI, Copilot CLI, OpenCode, Amp, Junie
                  keeps the rule in a marked block in the harness's global
-                 instructions file
+                 instructions file (for Gemini CLI, GEMINI.md: a name set
+                 by its context.fileName setting is not followed)
   Kiro, Roo Code writes the rule to pace.md in the harness's rules directory
   Cursor         says how to paste the rule into its settings
 
@@ -88,8 +89,9 @@ pub fn parse(args: Vec<OsString>) -> Result<Opts, String> {
     }
 }
 
-/// Runs `pace setup` as parsed by [`parse`]. Exits non-zero only when it
-/// tried to change something and every attempt failed.
+/// Runs `pace setup` as parsed by [`parse`]. Exits non-zero when any
+/// change it tried failed, so that a caller reading only the exit status
+/// sees it.
 pub fn setup(parsed: Result<Opts, String>) -> ExitCode {
     let (remove, dry_run) = match parsed {
         Ok(Opts::Run { remove, dry_run }) => (remove, dry_run),
@@ -139,7 +141,7 @@ pub fn setup(parsed: Result<Opts, String>) -> ExitCode {
         report.line(name, outcome);
     }
     report.line("Cursor", cursor(home.as_deref(), remove));
-    if report.attempted > 0 && report.succeeded == 0 {
+    if report.failed > 0 {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
@@ -164,24 +166,21 @@ enum Outcome {
 
 #[derive(Default)]
 struct Report {
-    attempted: usize,
-    succeeded: usize,
+    failed: usize,
 }
 
 impl Report {
     fn line(&mut self, harness: &str, outcome: Outcome) {
         let text = match outcome {
-            Outcome::Done(text) | Outcome::Unchanged(text) => {
-                self.attempted += 1;
-                self.succeeded += 1;
-                text
-            }
             Outcome::Failed(text) => {
-                self.attempted += 1;
+                self.failed += 1;
                 format!("failed: {text}")
             }
             Outcome::Skipped(text) => format!("skipped: {text}"),
-            Outcome::Absent(text) | Outcome::Note(text) => text,
+            Outcome::Done(text)
+            | Outcome::Unchanged(text)
+            | Outcome::Absent(text)
+            | Outcome::Note(text) => text,
         };
         println!("{harness}: {text}");
     }
@@ -340,7 +339,8 @@ struct Target {
     dir: PathBuf,
     /// The file to write the rule to.
     file: PathBuf,
-    /// Every file `--remove` takes the rule out of.
+    /// Every file the harness may read the rule from: `--remove` takes it
+    /// out of each, and writing `file` takes it out of the others.
     all: Vec<PathBuf>,
     kind: Kind,
 }
@@ -369,7 +369,8 @@ fn targets(home: Option<&Path>) -> Vec<Result<Target, &'static str>> {
         file,
         kind,
     };
-    // Codex reads AGENTS.override.md instead of AGENTS.md when it exists.
+    // Codex reads AGENTS.override.md instead of AGENTS.md when it exists;
+    // a block left in AGENTS.md would come back, stale, if it were deleted.
     let codex = env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
     let codex_override = codex.join("AGENTS.override.md");
     let codex_file = if codex_override.exists() {
@@ -471,9 +472,18 @@ fn wire(target: &Target, dry_run: bool) -> Outcome {
         Ok(new) => new,
         Err(err) => return Outcome::Failed(format!("{shown}: {err}")),
     };
+    let others = match strip_others(target, dry_run) {
+        Ok(others) => others,
+        Err(err) => return Outcome::Failed(err),
+    };
     let done = match &old {
         Some(old) if *old == new => {
-            return Outcome::Unchanged(format!("{shown} already has this version's rule"));
+            return match others {
+                Some(others) => {
+                    Outcome::Done(format!("{shown} already has this version's rule; {others}"))
+                }
+                None => Outcome::Unchanged(format!("{shown} already has this version's rule")),
+            };
         }
         Some(old) if block::contains(old) => "updated the rule in",
         Some(_) => "added the rule to",
@@ -488,38 +498,52 @@ fn wire(target: &Target, dry_run: bool) -> Outcome {
         _ => Ok(()),
     }
     .and_then(|()| write(file, &new));
-    match written {
-        Ok(()) => Outcome::Done(format!("{done} {shown}")),
-        Err(err) => Outcome::Failed(format!("cannot write {shown}: {err}")),
+    match (written, others) {
+        (Ok(()), Some(others)) => Outcome::Done(format!("{done} {shown}; {others}")),
+        (Ok(()), None) => Outcome::Done(format!("{done} {shown}")),
+        (Err(err), _) => Outcome::Failed(format!("cannot write {shown}: {err}")),
     }
+}
+
+/// Takes the rule out of the files of `target` other than the one it is
+/// written to, saying what was done, if anything.
+fn strip_others(target: &Target, dry_run: bool) -> Result<Option<String>, String> {
+    let mut done = vec![];
+    for file in target.all.iter().filter(|file| **file != target.file) {
+        done.extend(strip(file, target.kind, dry_run)?);
+    }
+    Ok((!done.is_empty()).then(|| done.join("; ")))
+}
+
+/// Takes the rule out of `file`, deleting the file if the rule was all it
+/// held and `kind` allows it; says what was done, if anything.
+fn strip(file: &Path, kind: Kind, dry_run: bool) -> Result<Option<String>, String> {
+    let shown = file.display();
+    let Some(old) = read(file)? else {
+        return Ok(None);
+    };
+    let Some(new) = block::remove(&old).map_err(|err| format!("{shown}: {err}"))? else {
+        return Ok(None);
+    };
+    let delete = new.trim().is_empty() && kind != Kind::OnlyIfPresent;
+    let (done, result) = match (delete, dry_run) {
+        (true, true) => ("would delete", Ok(())),
+        (false, true) => ("would remove the rule from", Ok(())),
+        (true, false) => ("deleted", fs::remove_file(file)),
+        (false, false) => ("removed the rule from", write(file, &new)),
+    };
+    result.map_err(|err| format!("cannot change {shown}: {err}"))?;
+    Ok(Some(format!("{done} {shown}")))
 }
 
 /// Takes the rule out of each of `target`'s files.
 fn unwire(target: &Target, dry_run: bool) -> Outcome {
     let mut changed = vec![];
     for file in &target.all {
-        let shown = file.display();
-        let old = match read(file) {
-            Ok(Some(old)) => old,
-            Ok(None) => continue,
+        match strip(file, target.kind, dry_run) {
+            Ok(done) => changed.extend(done),
             Err(err) => return Outcome::Failed(err),
-        };
-        let new = match block::remove(&old) {
-            Ok(Some(new)) => new,
-            Ok(None) => continue,
-            Err(err) => return Outcome::Failed(format!("{shown}: {err}")),
-        };
-        let delete = new.trim().is_empty() && target.kind != Kind::OnlyIfPresent;
-        let (done, result) = match (delete, dry_run) {
-            (true, true) => ("would delete", Ok(())),
-            (false, true) => ("would remove the rule from", Ok(())),
-            (true, false) => ("deleted", fs::remove_file(file)),
-            (false, false) => ("removed the rule from", write(file, &new)),
-        };
-        if let Err(err) = result {
-            return Outcome::Failed(format!("cannot change {shown}: {err}"));
         }
-        changed.push(format!("{done} {shown}"));
     }
     if changed.is_empty() {
         Outcome::Unchanged("no rule to remove".into())
@@ -556,25 +580,39 @@ fn read(file: &Path) -> Result<Option<String>, String> {
     }
 }
 
-/// Replaces the file's contents whole: written beside it and renamed over
-/// it, keeping its permissions. A symlink is written through, so a file kept
-/// in a dotfiles repo stays there rather than being replaced by a copy.
+/// Replaces the file's contents whole: written beside it, flushed to disk,
+/// and renamed over it, so a crash leaves the old contents or the new, never
+/// an empty file; then given the old file's permissions. A symlink is
+/// written through, so a file kept in a dotfiles repo stays there rather
+/// than being replaced by a copy. A read-only file is refused, not replaced.
+/// No temporary file is left behind.
 fn write(file: &Path, text: &str) -> io::Result<()> {
     let existing = fs::canonicalize(file).ok();
     let target = existing.as_deref().unwrap_or(file);
+    let permissions = match &existing {
+        Some(existing) => Some(fs::metadata(existing)?.permissions()),
+        None => None,
+    };
+    if permissions.as_ref().is_some_and(|p| p.readonly()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the file is read-only",
+        ));
+    }
     let name = target.file_name().unwrap_or(OsStr::new("file"));
     let mut temp_name = OsString::from(".");
     temp_name.push(name);
     temp_name.push(format!(".{}.tmp", std::process::id()));
     let temp = target.with_file_name(temp_name);
-    let result = fs::write(&temp, text)
-        .and_then(|()| match &existing {
-            Some(existing) => fs::set_permissions(&temp, fs::metadata(existing)?.permissions()),
-            None => Ok(()),
-        })
+    let written = fs::File::create(&temp)
+        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()))
         .and_then(|()| fs::rename(&temp, target));
-    if result.is_err() {
+    if written.is_err() {
         let _ = fs::remove_file(&temp);
+        return written;
     }
-    result
+    match permissions {
+        Some(permissions) => fs::set_permissions(target, permissions),
+        None => Ok(()),
+    }
 }
