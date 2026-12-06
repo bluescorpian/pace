@@ -6,6 +6,9 @@
     "name": "Harry Kruger"
   },
   "license": "MIT",
+  "network": {
+    "hosts": ["github.com"]
+  },
   "userConfig": {
     "patterns": {
       "type": "string",
@@ -16,7 +19,7 @@
     "binary": {
       "type": "string",
       "title": "pace binary",
-      "description": "Absolute path to the pace binary. Empty: the first pace on PATH.",
+      "description": "Absolute path to the pace binary. Empty: the first pace on PATH, else the release binary the plugin fetches for itself.",
       "default": ""
     }
   }

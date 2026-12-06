@@ -19,7 +19,16 @@ commands.
 
 ## Set up with your agent
 
-Paste this into your coding agent:
+**Claude Code alone**: install the [plugin](claude-code/README.md) and you
+are done. It fetches the pace binary of its own version the first time it
+finds none ([Finding pace](claude-code/README.md#finding-pace)):
+
+```
+/plugin install pace --marketplace bluescorpian/pace
+```
+
+For other harnesses, or to have `pace` in your own terminal too, paste
+this into your coding agent:
 
 ```text
 Install pace, a machine-wide queue for heavy dev commands, from
@@ -42,7 +51,7 @@ without changing anything; `pace setup --remove` undoes it.
 
 | Harness | What `pace setup` does | How commands reach pace |
 | ------- | ---------------------- | ----------------------- |
-| Claude Code | Installs the [plugin](claude-code/README.md) | The plugin rewrites approved heavy Bash calls |
+| Claude Code | Installs the [plugin](claude-code/README.md) | The plugin rewrites approved heavy Bash calls, fetching pace itself if none is installed |
 | Codex, Gemini CLI, Copilot CLI, Amp, Junie | Keeps the rule in a marked block in the global instructions file | The agent follows the rule |
 | OpenCode | The same, but only if its global `AGENTS.md` exists: creating it would stop OpenCode loading `~/.claude/CLAUDE.md` | The agent follows the rule |
 | Kiro, Roo Code | Writes the rule to `pace.md` in the global rules directory | The agent follows the rule |
@@ -159,7 +168,10 @@ While the repository is private, these need your GitHub access: download
 the archives with `gh release download --repo bluescorpian/pace --pattern
 'pace-<target>*'`, and give Nix and Cargo the SSH URL
 (`git+ssh://git@github.com/bluescorpian/pace`,
-`ssh://git@github.com/bluescorpian/pace`).
+`ssh://git@github.com/bluescorpian/pace`). The Claude Code plugin's own
+fetch of the binary needs public release assets, so until then it fails
+with a 404, says so, and leaves commands unqueued: install the binary by
+one of these routes.
 
 Check it with `pace --version`. The release workflow runs these same steps
 on fresh Linux, macOS and Windows machines before each release
@@ -203,7 +215,9 @@ the details.
 
 The `claude-code/` folder is a Claude Code plugin that runs the heavy Bash
 commands agents and subagents type under pace, once Claude Code has
-allowed them as typed. Install it from this repository:
+allowed them as typed. Installing it is the whole setup: with no `pace`
+on `PATH`, it fetches the release binary of its own version. Install it
+from this repository:
 
 ```
 /plugin install pace --marketplace bluescorpian/pace
