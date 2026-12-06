@@ -4,14 +4,14 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::time::Duration;
 
-use crate::capacity;
+use crate::capacity::{self, Capacity};
 use crate::msg;
 use crate::order;
 use crate::paths;
-use crate::record::{State, now_ms};
+use crate::record::{Priority, State, now_ms};
 use crate::settings::Settings;
 use crate::size;
-use crate::store::{Owner, Store};
+use crate::store::{Entry, Owner, Store};
 
 pub fn status() -> Result<(), String> {
     let dir = paths::state_dir()?;
@@ -28,99 +28,174 @@ pub fn status() -> Result<(), String> {
     let now = now_ms();
     let stale_ms = u64::try_from(settings.stale_after().as_millis()).unwrap_or(u64::MAX);
 
-    let mut out = String::new();
     let holding: Vec<_> = entries
         .iter()
         .filter(|e| e.record.state != State::Waiting)
         .collect();
-    let promised: u64 = holding.iter().map(|e| e.record.outstanding_mem()).sum();
-    match capacity::read() {
+    let memory = Memory {
+        capacity: capacity::read(),
+        promised: holding.iter().map(|e| e.record.outstanding_mem()).sum(),
+        running_jobs: holding.len(),
+    };
+    let jobs: Vec<Job> = entries
+        .iter()
+        .map(|entry| Job::new(entry, now, stale_ms, &settings))
+        .collect();
+    let out = text(&memory, &jobs, now);
+    io::stdout()
+        .write_all(out.as_bytes())
+        .map_err(|err| err.to_string())
+}
+
+/// Memory as `pace status` reports it.
+struct Memory {
+    capacity: Result<Capacity, String>,
+    /// Memory promised to running jobs and not yet grown into.
+    promised: u64,
+    /// Jobs holding memory: those not waiting.
+    running_jobs: usize,
+}
+
+/// What `pace status` adds to a job's state, the first that applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Note {
+    /// Waiting, but its wrapper has not refreshed its record within
+    /// `stale_after_secs`.
+    Stale,
+    /// Waiting past the starvation limit (decision 22).
+    Starved,
+    /// Waiting, and takes the fast lane (decision 23).
+    FastLane,
+    /// Running, but its wrapper is gone while its root process lives.
+    WrapperGone,
+}
+
+/// One running or waiting job as `pace status` reports it.
+struct Job {
+    seq: u64,
+    state: State,
+    note: Option<Note>,
+    /// Its class now: a waiting job's raised by its wait (decision 21).
+    class: Priority,
+    /// The class it was given, when its wait has raised it since.
+    aged_from: Option<Priority>,
+    expected_mem: u64,
+    measured_mem: Option<u64>,
+    arrived_ms: u64,
+    started_ms: Option<u64>,
+    /// The job's root process once started, else its wrapper.
+    pid: u32,
+    command: Vec<String>,
+}
+
+impl Job {
+    fn new(entry: &Entry, now: u64, stale_ms: u64, settings: &Settings) -> Job {
+        let r = &entry.record;
+        let note = match (r.state, entry.owner) {
+            (State::Waiting, _) if now.saturating_sub(r.refreshed_ms) > stale_ms => {
+                Some(Note::Stale)
+            }
+            (State::Waiting, _) if order::starved(r, now, settings) => Some(Note::Starved),
+            (State::Waiting, _) if order::fast_lane(r, settings) => Some(Note::FastLane),
+            (State::Running, Owner::Orphan) => Some(Note::WrapperGone),
+            _ => None,
+        };
+        let class = match r.state {
+            State::Waiting => order::class(r, now, settings),
+            _ => r.priority,
+        };
+        Job {
+            seq: r.seq,
+            state: r.state,
+            note,
+            class,
+            aged_from: (class != r.priority).then_some(r.priority),
+            expected_mem: r.expected_mem,
+            measured_mem: r.measured_mem,
+            arrived_ms: r.arrived_ms,
+            started_ms: r.started_ms,
+            pid: r.root.map_or(r.wrapper.pid, |root| root.pid),
+            command: r.command.clone(),
+        }
+    }
+}
+
+/// The text form: a memory line, then a table of jobs.
+fn text(memory: &Memory, jobs: &[Job], now: u64) -> String {
+    let mut out = String::new();
+    match &memory.capacity {
         Ok(cap) => writeln!(
             out,
             "memory: {} available of {}; {} promised to {} running job{} and not yet in use",
             size::format(cap.available),
             size::format(cap.total),
-            size::format(promised),
-            holding.len(),
-            if holding.len() == 1 { "" } else { "s" },
+            size::format(memory.promised),
+            memory.running_jobs,
+            if memory.running_jobs == 1 { "" } else { "s" },
         ),
         Err(err) => writeln!(out, "memory: unknown ({err})"),
     }
     .ok();
-    if entries.is_empty() {
+    if jobs.is_empty() {
         out.push_str("no jobs running or waiting\n");
-    } else {
-        let rows: Vec<[String; 8]> = entries
-            .iter()
-            .map(|entry| {
-                let r = &entry.record;
-                let state = match (r.state, entry.owner) {
-                    (State::Waiting, _) if now.saturating_sub(r.refreshed_ms) > stale_ms => {
-                        "waiting (stale)"
-                    }
-                    (State::Waiting, _) if order::starved(r, now, &settings) => "waiting (starved)",
-                    (State::Waiting, _) if order::fast_lane(r, &settings) => "waiting (fast lane)",
-                    (State::Waiting, _) => "waiting",
-                    (State::Running, Owner::Wrapper) => "running",
-                    (State::Running, Owner::Orphan) => "running (wrapper gone)",
-                    (State::Unknown, _) => "unknown",
-                };
-                let since = r
-                    .started_ms
-                    .filter(|_| r.state != State::Waiting)
-                    .unwrap_or(r.arrived_ms);
-                let pid = r.root.map_or(r.wrapper.pid, |root| root.pid);
-                // A waiting job's class now, raised by its wait (decision 21).
-                let class = match r.state {
-                    State::Waiting => {
-                        let now_class = order::class(r, now, &settings);
-                        if now_class == r.priority {
-                            now_class.to_string()
-                        } else {
-                            format!("{now_class} (aged from {})", r.priority)
-                        }
-                    }
-                    _ => r.priority.to_string(),
-                };
-                [
-                    r.seq.to_string(),
-                    state.to_string(),
-                    class,
-                    size::format(r.expected_mem),
-                    r.measured_mem.map_or("-".into(), size::format),
-                    msg::duration(Duration::from_millis(now.saturating_sub(since))),
-                    pid.to_string(),
-                    r.command.join(" "),
-                ]
-            })
-            .collect();
-        let header = [
-            "JOB", "STATE", "CLASS", "MEM", "USED", "FOR", "PID", "COMMAND",
-        ]
-        .map(String::from);
-        let mut widths = [0usize; 8];
-        for row in std::iter::once(&header).chain(&rows) {
-            for (width, cell) in widths.iter_mut().zip(row) {
-                *width = (*width).max(cell.chars().count());
-            }
-        }
-        for row in std::iter::once(&header).chain(&rows) {
-            let line: Vec<String> = row
-                .iter()
-                .zip(widths)
-                .enumerate()
-                .map(|(i, (cell, width))| {
-                    if i == 7 {
-                        cell.clone()
-                    } else {
-                        format!("{cell:<width$}")
-                    }
-                })
-                .collect();
-            writeln!(out, "{}", line.join("  ")).ok();
+        return out;
+    }
+    let rows: Vec<[String; 8]> = jobs
+        .iter()
+        .map(|job| {
+            let state = match (job.state, job.note) {
+                (State::Waiting, Some(Note::Stale)) => "waiting (stale)",
+                (State::Waiting, Some(Note::Starved)) => "waiting (starved)",
+                (State::Waiting, Some(Note::FastLane)) => "waiting (fast lane)",
+                (State::Waiting, _) => "waiting",
+                (State::Running, Some(Note::WrapperGone)) => "running (wrapper gone)",
+                (State::Running, _) => "running",
+                (State::Unknown, _) => "unknown",
+            };
+            let since = job
+                .started_ms
+                .filter(|_| job.state != State::Waiting)
+                .unwrap_or(job.arrived_ms);
+            let class = match job.aged_from {
+                Some(from) => format!("{} (aged from {from})", job.class),
+                None => job.class.to_string(),
+            };
+            [
+                job.seq.to_string(),
+                state.to_string(),
+                class,
+                size::format(job.expected_mem),
+                job.measured_mem.map_or("-".into(), size::format),
+                msg::duration(Duration::from_millis(now.saturating_sub(since))),
+                job.pid.to_string(),
+                job.command.join(" "),
+            ]
+        })
+        .collect();
+    let header = [
+        "JOB", "STATE", "CLASS", "MEM", "USED", "FOR", "PID", "COMMAND",
+    ]
+    .map(String::from);
+    let mut widths = [0usize; 8];
+    for row in std::iter::once(&header).chain(&rows) {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
         }
     }
-    io::stdout()
-        .write_all(out.as_bytes())
-        .map_err(|err| err.to_string())
+    for row in std::iter::once(&header).chain(&rows) {
+        let line: Vec<String> = row
+            .iter()
+            .zip(widths)
+            .enumerate()
+            .map(|(i, (cell, width))| {
+                if i == 7 {
+                    cell.clone()
+                } else {
+                    format!("{cell:<width$}")
+                }
+            })
+            .collect();
+        writeln!(out, "{}", line.join("  ")).ok();
+    }
+    out
 }

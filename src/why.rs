@@ -7,15 +7,15 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::time::Duration;
 
-use crate::capacity;
-use crate::cpu::{self, Budget, CpuRule};
+use crate::capacity::{self, Capacity};
+use crate::cpu::{self, Budget, CpuRule, Reading};
 use crate::decide::{Decision, decide};
-use crate::guard::{self, Verdict};
+use crate::guard::{self, Held, Verdict};
 use crate::msg;
 use crate::order;
 use crate::paths;
 use crate::priority;
-use crate::record::{ProcId, State, now_ms};
+use crate::record::{ProcId, Record, State, now_ms};
 use crate::run::{
     Plan, RunOpts, Why, describe_cores, describe_duration, describe_held, describe_limit,
     describe_mem,
@@ -49,6 +49,72 @@ pub fn why(opts: &RunOpts) -> Result<(), String> {
     let now = now_ms();
     let me = plan.record(u64::MAX, ProcId { pid: 0, start: 0 }, now);
 
+    let holding: Vec<&Record> = records
+        .iter()
+        .filter(|r| r.state != State::Waiting)
+        .collect();
+    let budget = Budget::new(reading, &holding, now, &settings);
+    let outcome = match decide(&records, &me, capacity, reading, now, &settings) {
+        Decision::Wait(waiting) => Outcome::Wait(Why::Memory(waiting)),
+        Decision::Start => {
+            match guard::check(&records, &me, capacity, pressure, now, None, &settings) {
+                Verdict::Pass => Outcome::Start,
+                Verdict::Hold(held) if guard::alone(&records, &me) => Outcome::LoneHold(held),
+                Verdict::Hold(held) | Verdict::Overridden(held) => Outcome::Wait(Why::Guard(held)),
+            }
+        }
+    };
+    let report = Report {
+        fast_lane: order::fast_lane(&me, &settings),
+        plan,
+        capacity,
+        pressure,
+        reading,
+        promised: holding.iter().map(|r| r.outstanding_mem()).sum(),
+        running_jobs: holding.len(),
+        budget,
+        outcome,
+    };
+    let out = text(&report, &settings);
+    io::stdout()
+        .write_all(out.as_bytes())
+        .map_err(|err| err.to_string())
+}
+
+/// What `pace why` concludes.
+enum Outcome {
+    Start,
+    Wait(Why),
+    /// A guard holds it with nothing else running: for at most
+    /// `lone_hold_secs`.
+    LoneHold(Held),
+}
+
+/// Everything `pace why` reports.
+struct Report {
+    plan: Plan,
+    fast_lane: bool,
+    capacity: Capacity,
+    pressure: Option<f64>,
+    reading: Reading,
+    /// Memory promised to running jobs and not yet grown into.
+    promised: u64,
+    /// Jobs holding memory: those not waiting.
+    running_jobs: usize,
+    budget: Budget,
+    outcome: Outcome,
+}
+
+/// The text form: one line per input to the decision, then the verdict.
+fn text(report: &Report, settings: &Settings) -> String {
+    let Report {
+        plan,
+        capacity,
+        pressure,
+        reading,
+        budget,
+        ..
+    } = report;
     let mut out = String::new();
     let id = &plan.identity;
     writeln!(out, "command: {}", id.label()).ok();
@@ -73,7 +139,7 @@ pub fn why(opts: &RunOpts) -> Result<(), String> {
         describe_duration(plan.duration.as_ref())
     )
     .ok();
-    if order::fast_lane(&me, &settings) {
+    if report.fast_lane {
         writeln!(
             out,
             "fast lane: its recorded runs here take at most {} and {}, so it goes ahead of the queue",
@@ -86,14 +152,14 @@ pub fn why(opts: &RunOpts) -> Result<(), String> {
         out,
         "expected memory: {}, {}",
         size::format(plan.mem.bytes),
-        describe_mem(&plan.mem, &settings)
+        describe_mem(&plan.mem, settings)
     )
     .ok();
     if settings.cpu_rule != CpuRule::Off {
         writeln!(
             out,
             "typical cores: {}",
-            describe_cores(plan.cores.as_ref(), reading.cores, &settings)
+            describe_cores(plan.cores.as_ref(), reading.cores, settings)
         )
         .ok();
     }
@@ -102,28 +168,22 @@ pub fn why(opts: &RunOpts) -> Result<(), String> {
             out,
             "runtime limit: {}, {}",
             msg::duration(after),
-            describe_limit(&plan.limit, &settings)
+            describe_limit(&plan.limit, settings)
         ),
         None => writeln!(out, "runtime limit: none (--timeout 0)"),
     }
     .ok();
 
-    let holding: Vec<_> = records
-        .iter()
-        .filter(|r| r.state != State::Waiting)
-        .collect();
-    let promised: u64 = holding.iter().map(|r| r.outstanding_mem()).sum();
     writeln!(
         out,
         "memory: {} available of {}; {} promised to {} running job{} and not yet in use",
         size::format(capacity.available),
         size::format(capacity.total),
-        size::format(promised),
-        holding.len(),
-        if holding.len() == 1 { "" } else { "s" },
+        size::format(report.promised),
+        report.running_jobs,
+        if report.running_jobs == 1 { "" } else { "s" },
     )
     .ok();
-    let budget = Budget::new(reading, &holding, now, &settings);
     let cpu_line = match settings.cpu_rule {
         CpuRule::Off => "cpu: left out of the decision (cpu_rule = \"off\")".to_string(),
         _ if reading.cores == 0 => {
@@ -149,7 +209,7 @@ pub fn why(opts: &RunOpts) -> Result<(), String> {
         },
     };
     writeln!(out, "{cpu_line}").ok();
-    let floor = guard::pressure_floor(capacity, &settings);
+    let floor = guard::pressure_floor(*capacity, settings);
     match pressure {
         Some(pct) => writeln!(
             out,
@@ -166,24 +226,15 @@ pub fn why(opts: &RunOpts) -> Result<(), String> {
     }
     .ok();
 
-    let verdict = match decide(&records, &me, capacity, reading, now, &settings) {
-        Decision::Wait(waiting) => format!("would wait: {}", Why::Memory(waiting).describe()),
-        Decision::Start => {
-            match guard::check(&records, &me, capacity, pressure, now, None, &settings) {
-                Verdict::Pass => "would start now".into(),
-                Verdict::Hold(held) if guard::alone(&records, &me) => format!(
-                    "would wait: {}; with nothing else running, for at most {}",
-                    describe_held(&held),
-                    msg::duration(Duration::from_secs(settings.lone_hold_secs))
-                ),
-                Verdict::Hold(held) | Verdict::Overridden(held) => {
-                    format!("would wait: {}", describe_held(&held))
-                }
-            }
-        }
+    let verdict = match &report.outcome {
+        Outcome::Start => "would start now".into(),
+        Outcome::Wait(why) => format!("would wait: {}", why.describe()),
+        Outcome::LoneHold(held) => format!(
+            "would wait: {}; with nothing else running, for at most {}",
+            describe_held(held),
+            msg::duration(Duration::from_secs(settings.lone_hold_secs))
+        ),
     };
     writeln!(out, "{verdict}").ok();
-    io::stdout()
-        .write_all(out.as_bytes())
-        .map_err(|err| err.to_string())
+    out
 }
