@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs pace from its GitHub release on Linux or macOS: picks the archive
-# for this OS and CPU (README.md, Install), checks it against its .sha256 and
+# for this OS and CPU (docs/install.md), checks it against its .sha256 and
 # puts the binary in a directory you own. It needs no root and edits no
 # shell startup file.
 #
@@ -27,14 +27,14 @@ die() {
     exit 1
 }
 
-# The release target for this machine, from the README's table.
+# The release target for this machine, from docs/install.md's table.
 target() {
     os=$(uname -s)
     arch=$(uname -m)
     case "$arch" in
     x86_64 | amd64) arch=x86_64 ;;
     aarch64 | arm64) arch=aarch64 ;;
-    *) die "no release for CPU $arch; install from source (README.md, Install)" ;;
+    *) die "no release for CPU $arch; install from source (https://github.com/bluescorpian/pace/blob/main/docs/install.md)" ;;
     esac
     case "$os" in
     Linux) echo "$arch-unknown-linux-musl" ;;
@@ -46,9 +46,9 @@ target() {
         echo "$arch-apple-darwin"
         ;;
     MINGW* | MSYS* | CYGWIN*)
-        die "on Windows, run install.ps1 in PowerShell instead (README.md, Install)"
+        die "on Windows, run install.ps1 in PowerShell instead (https://github.com/bluescorpian/pace/blob/main/docs/install.md)"
         ;;
-    *) die "no release for $os; install from source (README.md, Install)" ;;
+    *) die "no release for $os; install from source (https://github.com/bluescorpian/pace/blob/main/docs/install.md)" ;;
     esac
 }
 
@@ -93,7 +93,7 @@ main() {
 
     say "downloading $base/$archive"
     fetch "$base/$archive" "$tmp/$archive" ||
-        die "download failed; while the repository is private, use the gh release download route (README.md, Install)"
+        die "download of $archive failed; other routes: https://github.com/bluescorpian/pace/blob/main/docs/install.md"
     fetch "$base/$archive.sha256" "$tmp/$archive.sha256" || die "download of $archive.sha256 failed"
     want=$(cut -d ' ' -f 1 <"$tmp/$archive.sha256")
     got=$(sha256 "$tmp/$archive")

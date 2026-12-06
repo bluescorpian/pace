@@ -1,5 +1,5 @@
-# Installs pace from its GitHub release on Windows: the steps of README.md,
-# Install, with the download. It needs no administrator rights.
+# Installs pace from its GitHub release on Windows: the by-hand steps of
+# docs/install.md, with the download. It needs no administrator rights.
 #
 #   irm https://raw.githubusercontent.com/bluescorpian/pace/main/install.ps1 | iex
 #
@@ -32,7 +32,7 @@
         foreach ($name in $archive, "$archive.sha256") {
             curl.exe -fsSL -o (Join-Path $tmp $name) "$base/$name"
             if ($LASTEXITCODE -ne 0) {
-                throw "download of $name failed; while the repository is private, use the gh release download route (README.md, Install)"
+                throw "download of $name failed; other routes: https://github.com/bluescorpian/pace/blob/main/docs/install.md"
             }
         }
         $zip = Join-Path $tmp $archive

@@ -48,11 +48,11 @@ repository's releases, checks it against the release's `.sha256` and its
 `--version`, and keeps it in the plugin's data folder, which survives
 plugin updates; a line in the transcript says where. The fetch starts with
 the session and takes a few seconds; until it ends, heavy commands run as
-typed. If it fails (offline, no release for the version or platform, a
-private repository) the transcript says why once, commands keep running
-as typed, and a network failure is tried once more at the next heavy
-command. A `binary` option that is not pace is never replaced by a fetch.
-Decision 32 in `docs/design/` has the reasons.
+typed. If it fails (offline, or no release for the version or platform)
+the transcript says why once, commands keep running as typed, and a
+network failure is tried once more at the next heavy command. A `binary`
+option that is not pace is never replaced by a fetch. Decision 33 in
+`docs/design/` has the reasons.
 
 The fetched binary is not on your shell's `PATH`: for `pace status` and
 the other subcommands in a terminal, use the path the transcript gave, or
@@ -72,15 +72,9 @@ install pace as in step 2 below.
    `claude plugin install pace --marketplace bluescorpian/pace`. In the
    desktop app, where `/plugin` does not run: + next to the prompt box,
    Plugins, Add marketplace with `bluescorpian/pace`, then Add plugin.
-
-   While the repository is private, this works only for GitHub accounts
-   that can read it, on a machine that already has a git credential for
-   github.com (an SSH key, or `gh auth login` then `gh auth setup-git`);
-   the install never asks for one. The binary fetch needs no credential
-   but does need public release assets, so while the repository is
-   private it fails with a 404 and step 2 is needed.
 2. Optional: install the `pace` binary yourself and put it on `PATH` (or
-   set the `binary` option below), see [Install](../README.md#install).
+   set the `binary` option below), see
+   [docs/install.md](../docs/install.md).
    The mod then uses it and fetches nothing, and `pace status` works in
    your own terminal.
 

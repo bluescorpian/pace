@@ -2,7 +2,7 @@
 installed pace: the first `pace` on PATH.
 
 The release workflow runs this on fresh runners, after installing pace from
-the built archives as the README's Install section says. It needs Python 3
+the built archives by the by-hand steps in docs/install.md. It needs Python 3
 and nothing else: the jobs it queues are this same script (`hold`, `touch`,
 `nested`), so they behave alike on Linux, macOS and Windows. The cargo tests
 cover the same ground against the binary cargo builds (tests/cli.rs).

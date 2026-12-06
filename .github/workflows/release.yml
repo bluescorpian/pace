@@ -97,7 +97,7 @@ jobs:
           if-no-files-found: error
 
   # The smoke test on a fresh runner per target, against pace installed
-  # from the archive by the README's Install steps (the download aside: the
+  # from the archive by docs/install.md's by-hand steps (the download aside: the
   # archive comes from this run's artifacts), and the one-line installers
   # run against the same archives. Nothing here builds pace.
   install:
@@ -129,7 +129,7 @@ jobs:
           name: pace-${{ matrix.target }}
           path: download
 
-      # README.md, Install: Linux and macOS.
+      # docs/install.md, By hand: Linux and macOS.
       - if: runner.os != 'Windows'
         working-directory: download
         shell: bash
@@ -142,10 +142,10 @@ jobs:
           tar xzf "pace-$TARGET.tar.gz" pace
           mkdir -p ~/.local/bin
           mv pace ~/.local/bin/
-          # The README has the user add ~/.local/bin to PATH if it is not.
+          # docs/install.md has the user add ~/.local/bin to PATH if it is not.
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      # README.md, Install: Windows.
+      # docs/install.md, By hand: Windows.
       - if: runner.os == 'Windows'
         working-directory: download
         shell: pwsh
@@ -165,7 +165,7 @@ jobs:
           # A user's new terminal reads the user Path; later steps read this.
           Add-Content $env:GITHUB_PATH $dir
 
-      # README.md, Install: the one-line installers, fetching this run's
+      # docs/install.md, One line: the installers, fetching this run's
       # archives rather than the release, which stays a draft until this job
       # passes. On a tag they must install that version; each must install
       # the binary the manual steps did, into a directory of its own.

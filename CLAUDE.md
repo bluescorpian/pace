@@ -19,11 +19,11 @@ OS-specific code is verified by pushing its branch and reading that run.
 
 `.github/workflows/release.yml` builds the archives on a `v*` tag, or on
 `workflow_dispatch` from any branch (artifacts only, no release). Its
-`install` job installs them with the README's Install steps and runs
+`install` job installs them with `docs/install.md`'s by-hand steps and runs
 `scripts/release-smoke.py` on fresh runners, then installs again with
 `install.sh` / `install.ps1` and checks both installs match: a change to
-the archive names or the install steps changes the README, the scripts
-and the workflow together.
+the archive names or the install steps changes `docs/install.md`, the
+scripts and the workflow together.
 
 ## Durable facts
 

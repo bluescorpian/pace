@@ -1,7 +1,7 @@
 // Which release binary the mod fetches when it finds no pace, and how it
 // checks what it got (decision 33). Pure: no engine calls, so it can be
 // tested on its own. The archive names and the `.sha256` files are made by
-// .github/workflows/release.yml; the README's Install table lists them.
+// .github/workflows/release.yml; docs/install.md's table lists them.
 
 /** Where the releases are. */
 export const RELEASES = 'https://github.com/bluescorpian/pace/releases/download'

@@ -58,11 +58,12 @@ Options:
   -h, --help     show this help
 ";
 
-/// The rule for agents. Its only copy: the README links here.
+/// The rule for agents. Its only copy: the README and docs/install.md
+/// link here.
 const RULE: &str = include_str!("setup/rule.md");
 
 /// The plugin's name and the marketplace it is installed from, as the
-/// README's Claude Code plugin section has them.
+/// README's Install section has them.
 const PLUGIN: &str = "pace";
 const MARKETPLACE: &str = "bluescorpian/pace";
 
