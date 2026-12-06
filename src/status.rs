@@ -87,16 +87,20 @@ struct Job {
     seq: u64,
     /// `waiting`, `running`, or `unknown` (a state from a newer version,
     /// counted as holding its memory).
+    #[serde(serialize_with = "json::serialize_state")]
     state: State,
     /// `stale`, `starved`, `fast_lane` (waiting jobs) or `wrapper_gone`
     /// (running ones): the first that applies, as the text adds it in
     /// parentheses; null for none.
     note: Option<Note>,
-    /// Its class now, `urgent`, `normal` or `bulk`: a waiting job's raised
+    /// Its class now, `urgent`, `normal` or `bulk` (or `unknown`, a class
+    /// from a newer version, ordered as `normal`): a waiting job's raised
     /// by its wait (decision 21).
+    #[serde(serialize_with = "json::serialize_class")]
     class: Priority,
     /// The class it was given, when its wait has raised it since; else
-    /// null.
+    /// null. Spelled as `class`.
+    #[serde(serialize_with = "json::serialize_opt_class")]
     aged_from: Option<Priority>,
     /// Memory it is expected to need, in bytes.
     expected_mem: u64,

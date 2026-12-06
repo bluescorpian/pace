@@ -16,13 +16,12 @@ use crate::cpu::{self, Budget, CpuRule, Reading};
 use crate::decide::{CpuWait, Decision, Waiting, decide};
 use crate::estimate::{LimitFrom, MemFrom};
 use crate::guard::{self, Held, Verdict};
-use crate::identity::Tier;
 use crate::json::{self, Format};
 use crate::msg;
 use crate::order;
 use crate::paths;
 use crate::priority::{self, ClassFrom};
-use crate::record::{Priority, ProcId, Record, State, now_ms};
+use crate::record::{ProcId, Record, State, now_ms};
 use crate::run::{
     Plan, RunOpts, Why, describe_cores, describe_duration, describe_held, describe_limit,
     describe_mem,
@@ -291,8 +290,9 @@ enum VerdictName {
 /// The document's `class`.
 #[derive(Serialize)]
 struct ClassJson<'a> {
-    /// `urgent`, `normal` or `bulk`.
-    class: Priority,
+    /// `urgent`, `normal` or `bulk`. (`unknown` cannot appear here: a
+    /// class pace does not know is never chosen.)
+    class: &'static str,
     /// `flag` (`--priority`), `env` (`PACE_PRIORITY`), `pattern` (a
     /// `[[priority]]` pattern in config.toml) or `default`.
     from: &'static str,
@@ -308,7 +308,7 @@ struct DurationJson {
     runs: usize,
     /// Where they ran: `dir` (this directory), `repo` (another worktree of
     /// its repository) or `program` (the same program elsewhere).
-    tier: Tier,
+    tier: &'static str,
 }
 
 /// The document's `expected_mem`.
@@ -322,7 +322,7 @@ struct MemJson {
     runs: Option<usize>,
     /// Where they ran, when `from` is `history` (as in
     /// `expected_duration`); else null.
-    tier: Option<Tier>,
+    tier: Option<&'static str>,
 }
 
 /// The document's `cores`.
@@ -334,7 +334,7 @@ struct CoresJson {
     /// How many runs the mean is of; null if never seen.
     runs: Option<usize>,
     /// Where they ran (as in `expected_duration`); null if never seen.
-    tier: Option<Tier>,
+    tier: Option<&'static str>,
     /// The cores it would book under the reserve rule; null under the
     /// others, or when the cores are unknown.
     books: Option<u32>,
@@ -350,8 +350,8 @@ struct LimitJson {
     /// stopped at their limit) or `ceiling` (nothing recorded).
     from: &'static str,
     /// Where the runs it comes from ran, for `history` and `after_stops`;
-    /// else null.
-    tier: Option<Tier>,
+    /// else null. Spelled as in `expected_duration`.
+    tier: Option<&'static str>,
     /// The longest of those runs, in ms; else null.
     longest_ms: Option<u64>,
     /// For `history`: whether that run was stopped at its limit; else
@@ -379,7 +379,7 @@ struct MemoryJson {
 #[derive(Serialize)]
 struct CpuJson {
     /// The `cpu_rule` setting: `reserve`, `live` or `off`.
-    rule: CpuRule,
+    rule: &'static str,
     /// Whether CPU takes part in the decision: false when the rule is off,
     /// the cores are unknown, or the live rule has no reading of use.
     active: bool,
@@ -551,7 +551,7 @@ impl<'a> WhyJson<'a> {
         };
         let expected_mem = match plan.mem.from {
             MemFrom::Flag => ("flag", None, None),
-            MemFrom::History { tier, runs } => ("history", Some(runs), Some(tier)),
+            MemFrom::History { tier, runs } => ("history", Some(runs), Some(json::tier(tier))),
             MemFrom::Default => ("default", None, None),
         };
         let runtime_limit = match plan.limit.from {
@@ -563,14 +563,18 @@ impl<'a> WhyJson<'a> {
                 capped,
             } => (
                 "history",
-                Some(tier),
+                Some(json::tier(tier)),
                 Some(ms(longest)),
                 Some(stopped),
                 Some(capped),
             ),
-            LimitFrom::AfterStops { tier, longest } => {
-                ("after_stops", Some(tier), Some(ms(longest)), None, None)
-            }
+            LimitFrom::AfterStops { tier, longest } => (
+                "after_stops",
+                Some(json::tier(tier)),
+                Some(ms(longest)),
+                None,
+                None,
+            ),
             LimitFrom::Ceiling => ("ceiling", None, None, None, None),
         };
         let known = reading.cores > 0;
@@ -607,14 +611,14 @@ impl<'a> WhyJson<'a> {
             repo: id.repo.as_deref(),
             repo_dir: id.rel.as_deref(),
             class: ClassJson {
-                class: plan.class.class,
+                class: json::class(plan.class.class),
                 from,
                 pattern,
             },
             expected_duration: plan.duration.map(|d| DurationJson {
                 ms: ms(d.duration),
                 runs: d.runs,
-                tier: d.tier,
+                tier: json::tier(d.tier),
             }),
             fast_lane: report.fast_lane,
             expected_mem: MemJson {
@@ -626,7 +630,7 @@ impl<'a> WhyJson<'a> {
             cores: CoresJson {
                 typical: plan.cores.map(|c| c.cores),
                 runs: plan.cores.map(|c| c.runs),
-                tier: plan.cores.map(|c| c.tier),
+                tier: plan.cores.map(|c| json::tier(c.tier)),
                 books: reserve.then(|| cpu::booking(plan.cores.map(|c| c.cores), reading.cores)),
             },
             runtime_limit: LimitJson {
@@ -644,7 +648,7 @@ impl<'a> WhyJson<'a> {
                 running_jobs: report.running_jobs,
             },
             cpu: CpuJson {
-                rule: settings.cpu_rule,
+                rule: json::cpu_rule(settings.cpu_rule),
                 active: budget.active(),
                 cores: known.then_some(reading.cores),
                 booked: reserve.then(|| f64::from(reading.cores) - budget.free),

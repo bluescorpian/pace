@@ -15,10 +15,20 @@
 //!   in milliseconds since the Unix epoch, durations in the unit their name
 //!   ends in (`_ms`, `_secs`), cores as plain numbers, commands as arrays of
 //!   arguments, enum values as lowercase `snake_case` strings.
+//!
+//! Enum values are spelled by the functions below, not by the types' own
+//! serde spellings: those belong to the records, history and config files,
+//! and a change there must not change this schema unnoticed. Each is an
+//! exhaustive match, so a new variant fails to compile until it is given a
+//! spelling here (and the version is bumped).
 
 use std::io::{self, Write};
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
+
+use crate::cpu::CpuRule;
+use crate::identity::Tier;
+use crate::record::{Priority, State};
 
 /// The schema version of every `--json` document. See the module docs for
 /// when it changes.
@@ -29,6 +39,65 @@ pub const VERSION: u32 = 1;
 pub enum Format {
     Text,
     Json,
+}
+
+/// `waiting`, `running`, or `unknown`: a state from a newer version of
+/// pace, which counts as holding its memory.
+pub fn state(state: State) -> &'static str {
+    match state {
+        State::Waiting => "waiting",
+        State::Running => "running",
+        State::Unknown => "unknown",
+    }
+}
+
+/// `urgent`, `normal`, `bulk`, or `unknown`: a class from a newer version
+/// of pace, ordered as `normal`.
+pub fn class(class: Priority) -> &'static str {
+    match class {
+        Priority::Urgent => "urgent",
+        Priority::Normal => "normal",
+        Priority::Bulk => "bulk",
+        Priority::Unknown => "unknown",
+    }
+}
+
+/// Where the runs an estimate comes from ran: `dir` (this directory),
+/// `repo` (another worktree of its repository) or `program` (the same
+/// program elsewhere).
+pub fn tier(tier: Tier) -> &'static str {
+    match tier {
+        Tier::Dir => "dir",
+        Tier::Repo => "repo",
+        Tier::Program => "program",
+    }
+}
+
+/// The `cpu_rule` setting: `reserve`, `live` or `off`.
+pub fn cpu_rule(rule: CpuRule) -> &'static str {
+    match rule {
+        CpuRule::Reserve => "reserve",
+        CpuRule::Live => "live",
+        CpuRule::Off => "off",
+    }
+}
+
+/// [`state`] for `#[serde(serialize_with)]`.
+pub fn serialize_state<S: Serializer>(value: &State, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(state(*value))
+}
+
+/// [`class`] for `#[serde(serialize_with)]`.
+pub fn serialize_class<S: Serializer>(value: &Priority, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(class(*value))
+}
+
+/// [`class`] of an optional class, for `#[serde(serialize_with)]`.
+pub fn serialize_opt_class<S: Serializer>(
+    value: &Option<Priority>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    value.map(class).serialize(s)
 }
 
 #[derive(Serialize)]
