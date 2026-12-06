@@ -17,6 +17,6 @@ for its own version, so the two cannot disagree.
    Claude Code plugin, or the rule in each harness's global instructions)
    so the rule holds in sessions without this skill.
 3. If `pace` is not found, run heavy commands as usual and tell the user
-   pace is not installed. Install it only if they ask, by the Install
-   section of https://github.com/bluescorpian/pace#install, then go back
-   to step 1.
+   pace is not installed. Install it only if they ask, by
+   https://github.com/bluescorpian/pace/blob/main/docs/install.md, then go
+   back to step 1.

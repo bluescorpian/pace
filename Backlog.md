@@ -57,8 +57,7 @@ key, and that a `tool.call` handler's `unsubscribe` takes effect; and what
 1. `git tag v0.1.0 && git push origin v0.1.0`; the release workflow checks
    the tag against `Cargo.toml` and `plugin.json` and makes a draft.
 2. Publish the draft.
-3. Decide repo visibility: while private, every install route needs
-   GitHub credentials.
+3. Decide repo visibility.
 
 Optional: macOS signing and notarisation.
 
@@ -90,9 +89,10 @@ make adoption easier:
 
 ## Unverified paths
 
-- Shared `PACE_DIR` across two accounts: the README's Linux steps come from
-  reading the code and have not been tried with a second account; macOS
-  steps are unwritten (check `dseditgroup` on a Mac).
+- Shared `PACE_DIR` across two accounts: the Linux steps in `docs/usage.md`
+  (Two accounts on one machine) come from reading the code and have not
+  been tried with a second account; macOS steps are unwritten (check
+  `dseditgroup` on a Mac).
 - Windows lowered priority: CI runners already run below normal, so the
   probe cannot tell set from inherited priority.
 - `nix build` tried on x86_64-linux only.

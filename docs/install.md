@@ -152,7 +152,8 @@ these install steps when pace is missing.
 
 1. **Claude Code**: `/plugin uninstall pace`, or `claude plugin uninstall
    pace` from a shell. Claude Code deletes the plugin's data folder with
-   it, and with it any pace binary the plugin fetched.
+   it, and with it any pace binary the plugin fetched;
+   `claude plugin uninstall --keep-data pace` keeps it.
 2. **Other agents**: `pace setup --remove` takes the rule out of every
    file above and deletes pace's Amp plugin. It leaves the rest of each
    file alone, and for Claude Code and Cursor says what to do by hand.

@@ -388,11 +388,11 @@ async function contentLength($: EngineInterface, url: string): Promise<number | 
   }
 }
 
-/** A non-2xx answer: final for most 4xx (a release not published, or assets
- *  of a private repository, which need a GitHub login); passing for a 5xx and
+/** A non-2xx answer: final for most 4xx (a release not published, or one
+ *  this machine has no access to); passing for a 5xx and
  *  for those that say "not now": 403 (GitHub's rate limit), 408 and 429. */
 function httpFailure(status: number, url: string): FetchError {
-  const why = status === 404 ? ': no such release, or the repository is private' : ''
+  const why = status === 404 ? ': no such release (or no access to it)' : ''
   const mayPass = status >= 500 || status === 403 || status === 408 || status === 429
   return new FetchError(`${url} answered ${status}${why}`, !mayPass)
 }
