@@ -1,0 +1,580 @@
+//! `pace setup`: tells each coding agent harness this user has to run heavy
+//! commands under pace (decision 31).
+//!
+//! Claude Code gets the plugin, which wraps the commands itself, so it gets
+//! no rule. The other harnesses get the rule in `setup/rule.md`, the one copy
+//! of it, in their global instructions file: as a marker-fenced block in a
+//! file the user may also write in ([`block`]), or as a file of pace's own
+//! where the harness loads every file in a directory. A harness counts as
+//! present when its config directory exists; setup never creates one, since
+//! that would change what the harness loads.
+//!
+//! Every path is from `docs/design/research/distribution.md` section 7, with
+//! the grade of its evidence there.
+
+mod block;
+
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Output, Stdio};
+
+use crate::store::Store;
+use crate::{msg, paths};
+
+const USAGE: &str = "\
+Usage: pace setup [--dry-run] [--remove]
+       pace setup --print
+
+Tells each coding agent harness found for this user to run heavy commands
+under pace, and creates pace's state directory. Prints one line per harness:
+what was done, skipped and why, or not found.
+
+  Claude Code    installs the pace plugin with `claude plugin install`
+  Codex, Gemini CLI, Copilot CLI, OpenCode, Amp, Junie
+                 keeps the rule in a marked block in the harness's global
+                 instructions file
+  Kiro, Roo Code writes the rule to pace.md in the harness's rules directory
+  Cursor         says how to paste the rule into its settings
+
+A harness is found by its config directory, which is never created. Running
+it again replaces the block with this version's rule and leaves the rest of
+the file as it is.
+
+Options:
+  --print        print the rule on stdout and change nothing
+  --remove       take the rule out of every file above; says how to
+                 uninstall the Claude Code plugin rather than doing it
+  --dry-run      say what would be done and change nothing
+  -h, --help     show this help
+";
+
+/// The rule for agents. Its only copy: the README links here.
+const RULE: &str = include_str!("setup/rule.md");
+
+/// The plugin's name and the marketplace it is installed from, as the
+/// README's Claude Code plugin section has them.
+const PLUGIN: &str = "pace";
+const MARKETPLACE: &str = "bluescorpian/pace";
+
+pub enum Opts {
+    Help,
+    Print,
+    Run { remove: bool, dry_run: bool },
+}
+
+/// Parses the arguments after `setup`.
+pub fn parse(args: Vec<OsString>) -> Result<Opts, String> {
+    let (mut print, mut remove, mut dry_run) = (false, false, false);
+    for arg in args {
+        match arg.to_str() {
+            Some("-h" | "--help") => return Ok(Opts::Help),
+            Some("--print") => print = true,
+            Some("--remove") => remove = true,
+            Some("--dry-run") => dry_run = true,
+            _ => {
+                return Err(format!(
+                    "setup: unexpected argument `{}`",
+                    arg.to_string_lossy()
+                ));
+            }
+        }
+    }
+    match (print, remove || dry_run) {
+        (true, true) => Err("setup: --print takes no other option".into()),
+        (true, false) => Ok(Opts::Print),
+        (false, _) => Ok(Opts::Run { remove, dry_run }),
+    }
+}
+
+/// Runs `pace setup` as parsed by [`parse`]. Exits non-zero only when it
+/// tried to change something and every attempt failed.
+pub fn setup(parsed: Result<Opts, String>) -> ExitCode {
+    let (remove, dry_run) = match parsed {
+        Ok(Opts::Run { remove, dry_run }) => (remove, dry_run),
+        Ok(Opts::Help) => {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(Opts::Print) => {
+            return match io::stdout().write_all(RULE.as_bytes()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    msg::say(format_args!("setup: {err}"));
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Err(err) => {
+            msg::say(err);
+            msg::say("run `pace setup --help` for usage");
+            return ExitCode::from(2);
+        }
+    };
+    let mut report = Report::default();
+    let home = dirs::home_dir();
+    report.line("pace state", state_dir(remove, dry_run));
+    report.line(
+        "Claude Code",
+        if remove {
+            claude_remove()
+        } else {
+            claude_install(dry_run)
+        },
+    );
+    for target in targets(home.as_deref()) {
+        let outcome = match &target {
+            Err(_) => Outcome::Failed("cannot find your home directory".into()),
+            Ok(target) if !target.dir.is_dir() => {
+                Outcome::Absent(format!("not found (no {})", target.dir.display()))
+            }
+            Ok(target) if remove => unwire(target, dry_run),
+            Ok(target) => wire(target, dry_run),
+        };
+        let name = match &target {
+            Ok(target) => target.harness,
+            Err(name) => name,
+        };
+        report.line(name, outcome);
+    }
+    report.line("Cursor", cursor(home.as_deref(), remove));
+    if report.attempted > 0 && report.succeeded == 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// What happened for one harness.
+enum Outcome {
+    /// Changed, or would have with `--dry-run`.
+    Done(String),
+    /// Already as it should be.
+    Unchanged(String),
+    /// A change was attempted and failed.
+    Failed(String),
+    /// Present, but deliberately left alone.
+    Skipped(String),
+    /// Not on this machine.
+    Absent(String),
+    /// Something for the user to do; nothing was attempted.
+    Note(String),
+}
+
+#[derive(Default)]
+struct Report {
+    attempted: usize,
+    succeeded: usize,
+}
+
+impl Report {
+    fn line(&mut self, harness: &str, outcome: Outcome) {
+        let text = match outcome {
+            Outcome::Done(text) | Outcome::Unchanged(text) => {
+                self.attempted += 1;
+                self.succeeded += 1;
+                text
+            }
+            Outcome::Failed(text) => {
+                self.attempted += 1;
+                format!("failed: {text}")
+            }
+            Outcome::Skipped(text) => format!("skipped: {text}"),
+            Outcome::Absent(text) | Outcome::Note(text) => text,
+        };
+        println!("{harness}: {text}");
+    }
+}
+
+/// Creates the state directory as a first run would, so that a sandboxed
+/// agent can be allowed to write to it before its first heavy command.
+fn state_dir(remove: bool, dry_run: bool) -> Outcome {
+    let dir = match paths::state_dir() {
+        Ok(dir) => dir,
+        Err(err) => return Outcome::Failed(err),
+    };
+    let shown = dir.display();
+    if remove {
+        return Outcome::Note(format!(
+            "left {shown} in place; delete it yourself to drop pace's history"
+        ));
+    }
+    if dir.is_dir() {
+        return Outcome::Unchanged(format!("{shown} exists"));
+    }
+    if dry_run {
+        return Outcome::Done(format!("would create {shown}"));
+    }
+    match Store::open(&dir) {
+        Ok(_) => Outcome::Done(format!("created {shown}")),
+        Err(err) => Outcome::Failed(format!("cannot create {shown}: {err}")),
+    }
+}
+
+/// Installs the plugin at user scope, `claude plugin install`'s default
+/// (checked against Claude Code 2.1.334's `--help`). No `-y`: that only
+/// accepts a command the marketplace declares, and this one declares none.
+fn claude_install(dry_run: bool) -> Outcome {
+    let Some(claude) = on_path("claude") else {
+        return Outcome::Absent("not found (no `claude` on PATH)".into());
+    };
+    let args = ["plugin", "install", PLUGIN, "--marketplace", MARKETPLACE];
+    let shown = format!("`claude {}`", args.join(" "));
+    if dry_run {
+        return Outcome::Done(format!("would run {shown}"));
+    }
+    match quiet(Command::new(&claude).args(args)) {
+        Ok(out) if out.status.success() => {
+            Outcome::Done(format!("ran {shown}: {}", last_line(&out)))
+        }
+        Ok(out) => Outcome::Failed(format!(
+            "{shown} failed ({}): {}",
+            out.status,
+            last_line(&out)
+        )),
+        Err(err) => Outcome::Failed(format!("cannot run {}: {err}", claude.display())),
+    }
+}
+
+/// Says how to uninstall the plugin if it is installed; uninstalling it is
+/// left to the user (decision 31).
+fn claude_remove() -> Outcome {
+    let Some(claude) = on_path("claude") else {
+        return Outcome::Absent("not found (no `claude` on PATH)".into());
+    };
+    let uninstall = format!("run `claude plugin uninstall {PLUGIN}` to remove the plugin");
+    match quiet(Command::new(&claude).args(["plugin", "list", "--json"])) {
+        Ok(out) if out.status.success() => match plugin_installed(&out.stdout) {
+            Some(true) => Outcome::Note(format!("the {PLUGIN} plugin is installed; {uninstall}")),
+            Some(false) => Outcome::Note(format!("the {PLUGIN} plugin is not installed")),
+            None => Outcome::Note(format!(
+                "cannot read `claude plugin list --json`; if the plugin is installed, {uninstall}"
+            )),
+        },
+        _ => Outcome::Note(format!(
+            "cannot list Claude Code's plugins; if the plugin is installed, {uninstall}"
+        )),
+    }
+}
+
+/// Whether `claude plugin list --json` lists the plugin: an array of
+/// objects whose `id` is `NAME@MARKETPLACE` (as Claude Code 2.1.334 prints
+/// it). `None` if the output is not that shape.
+fn plugin_installed(json: &[u8]) -> Option<bool> {
+    let list: Vec<serde_json::Value> = serde_json::from_slice(json).ok()?;
+    let mut ids = list.iter().map(|plugin| plugin.get("id")?.as_str());
+    ids.try_fold(false, |found, id| {
+        Some(found || id?.split('@').next() == Some(PLUGIN))
+    })
+}
+
+/// Runs `cmd` with no stdin, collecting its output.
+fn quiet(cmd: &mut Command) -> io::Result<Output> {
+    cmd.stdin(Stdio::null()).output()
+}
+
+/// The last non-empty line a command wrote, stderr first.
+fn last_line(out: &Output) -> String {
+    [&out.stderr, &out.stdout]
+        .iter()
+        .find_map(|bytes| {
+            String::from_utf8_lossy(bytes)
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "no output".into())
+}
+
+/// The program `name` on PATH. On Windows, with each PATHEXT extension, so
+/// that an npm install's `claude.cmd` is found as well as `claude.exe`; the
+/// standard library runs a `.cmd` given by path.
+fn on_path(name: &str) -> Option<PathBuf> {
+    let dirs = std::env::var_os("PATH")?;
+    let names: Vec<OsString> = if cfg!(windows) {
+        std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into())
+            .split(';')
+            .filter(|ext| !ext.is_empty())
+            .map(|ext| OsString::from(format!("{name}{ext}")))
+            .collect()
+    } else {
+        vec![OsString::from(name)]
+    };
+    std::env::split_paths(&dirs)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
+        .find(|path| executable(path))
+}
+
+#[cfg(unix)]
+fn executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn executable(path: &Path) -> bool {
+    path.is_file()
+}
+
+/// How a harness's file is kept.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A file the user may also write in: a block in it, the file created if
+    /// absent and deleted if the block was all it held.
+    Shared,
+    /// OpenCode's `AGENTS.md`: written only if it exists, and never deleted,
+    /// since while it is absent OpenCode loads `~/.claude/CLAUDE.md` instead.
+    OnlyIfPresent,
+    /// pace's own file in a directory the harness loads every file of.
+    Own,
+}
+
+struct Target {
+    harness: &'static str,
+    /// The harness's config directory: present means the harness is.
+    dir: PathBuf,
+    /// The file to write the rule to.
+    file: PathBuf,
+    /// Every file `--remove` takes the rule out of.
+    all: Vec<PathBuf>,
+    kind: Kind,
+}
+
+/// The harnesses that take the rule in a file, in report order; each is
+/// `Err(harness)` without a home directory. Paths are from
+/// `docs/design/research/distribution.md` section 7.
+fn targets(home: Option<&Path>) -> Vec<Result<Target, &'static str>> {
+    let names = [
+        "Codex",
+        "Gemini CLI",
+        "Copilot CLI",
+        "OpenCode",
+        "Amp",
+        "Junie",
+        "Kiro",
+        "Roo Code",
+    ];
+    let Some(home) = home else {
+        return names.into_iter().map(Err).collect();
+    };
+    let target = |harness, dir: PathBuf, file: PathBuf, kind| Target {
+        harness,
+        all: vec![file.clone()],
+        dir,
+        file,
+        kind,
+    };
+    // Codex reads AGENTS.override.md instead of AGENTS.md when it exists.
+    let codex = env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
+    let codex_override = codex.join("AGENTS.override.md");
+    let codex_file = if codex_override.exists() {
+        codex_override.clone()
+    } else {
+        codex.join("AGENTS.md")
+    };
+    let codex = Target {
+        harness: "Codex",
+        all: vec![codex_override, codex.join("AGENTS.md")],
+        file: codex_file,
+        dir: codex,
+        kind: Kind::Shared,
+    };
+    // GEMINI_CLI_HOME stands in for the home directory, not for ~/.gemini.
+    let gemini = env_dir("GEMINI_CLI_HOME")
+        .unwrap_or_else(|| home.to_owned())
+        .join(".gemini");
+    let copilot = env_dir("COPILOT_HOME").unwrap_or_else(|| home.join(".copilot"));
+    // XDG on every OS, Windows included.
+    let opencode = env_dir("OPENCODE_CONFIG_DIR").unwrap_or_else(|| {
+        env_dir("XDG_CONFIG_HOME")
+            .unwrap_or_else(|| home.join(".config"))
+            .join("opencode")
+    });
+    let amp = home.join(".config").join("amp");
+    let junie = home.join(".junie");
+    let kiro = home.join(".kiro");
+    let roo = home.join(".roo");
+    vec![
+        Ok(codex),
+        Ok(target(
+            "Gemini CLI",
+            gemini.clone(),
+            gemini.join("GEMINI.md"),
+            Kind::Shared,
+        )),
+        Ok(target(
+            "Copilot CLI",
+            copilot.clone(),
+            copilot.join("copilot-instructions.md"),
+            Kind::Shared,
+        )),
+        Ok(target(
+            "OpenCode",
+            opencode.clone(),
+            opencode.join("AGENTS.md"),
+            Kind::OnlyIfPresent,
+        )),
+        Ok(target(
+            "Amp",
+            amp.clone(),
+            amp.join("AGENTS.md"),
+            Kind::Shared,
+        )),
+        Ok(target(
+            "Junie",
+            junie.clone(),
+            junie.join("AGENTS.md"),
+            Kind::Shared,
+        )),
+        Ok(target(
+            "Kiro",
+            kiro.clone(),
+            kiro.join("steering").join("pace.md"),
+            Kind::Own,
+        )),
+        Ok(target(
+            "Roo Code",
+            roo.clone(),
+            roo.join("rules").join("pace.md"),
+            Kind::Own,
+        )),
+    ]
+}
+
+/// A directory named by `var`, if set and not empty.
+fn env_dir(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Puts the current rule in `target`'s file.
+fn wire(target: &Target, dry_run: bool) -> Outcome {
+    let file = &target.file;
+    let shown = file.display();
+    let old = match read(file) {
+        Ok(old) => old,
+        Err(err) => return Outcome::Failed(err),
+    };
+    if target.kind == Kind::OnlyIfPresent && old.is_none() {
+        return Outcome::Skipped(format!(
+            "{shown} does not exist, and creating it would stop OpenCode loading \
+             ~/.claude/CLAUDE.md; create it yourself, then run `pace setup` again"
+        ));
+    }
+    let new = match block::upsert(old.as_deref().unwrap_or(""), RULE) {
+        Ok(new) => new,
+        Err(err) => return Outcome::Failed(format!("{shown}: {err}")),
+    };
+    let done = match &old {
+        Some(old) if *old == new => {
+            return Outcome::Unchanged(format!("{shown} already has this version's rule"));
+        }
+        Some(old) if block::contains(old) => "updated the rule in",
+        Some(_) => "added the rule to",
+        None => "created",
+    };
+    if dry_run {
+        return Outcome::Done(format!("would have {done} {shown}"));
+    }
+    let written = match file.parent() {
+        // A rules directory inside the harness's existing config directory.
+        Some(parent) if target.kind == Kind::Own => fs::create_dir_all(parent),
+        _ => Ok(()),
+    }
+    .and_then(|()| write(file, &new));
+    match written {
+        Ok(()) => Outcome::Done(format!("{done} {shown}")),
+        Err(err) => Outcome::Failed(format!("cannot write {shown}: {err}")),
+    }
+}
+
+/// Takes the rule out of each of `target`'s files.
+fn unwire(target: &Target, dry_run: bool) -> Outcome {
+    let mut changed = vec![];
+    for file in &target.all {
+        let shown = file.display();
+        let old = match read(file) {
+            Ok(Some(old)) => old,
+            Ok(None) => continue,
+            Err(err) => return Outcome::Failed(err),
+        };
+        let new = match block::remove(&old) {
+            Ok(Some(new)) => new,
+            Ok(None) => continue,
+            Err(err) => return Outcome::Failed(format!("{shown}: {err}")),
+        };
+        let delete = new.trim().is_empty() && target.kind != Kind::OnlyIfPresent;
+        let (done, result) = match (delete, dry_run) {
+            (true, true) => ("would delete", Ok(())),
+            (false, true) => ("would remove the rule from", Ok(())),
+            (true, false) => ("deleted", fs::remove_file(file)),
+            (false, false) => ("removed the rule from", write(file, &new)),
+        };
+        if let Err(err) = result {
+            return Outcome::Failed(format!("cannot change {shown}: {err}"));
+        }
+        changed.push(format!("{done} {shown}"));
+    }
+    if changed.is_empty() {
+        Outcome::Unchanged("no rule to remove".into())
+    } else {
+        Outcome::Done(changed.join("; "))
+    }
+}
+
+/// Cursor keeps its user rules in its settings, not in a file.
+fn cursor(home: Option<&Path>, remove: bool) -> Outcome {
+    let Some(dir) = home.map(|home| home.join(".cursor")) else {
+        return Outcome::Absent("cannot find your home directory".into());
+    };
+    if !dir.is_dir() {
+        return Outcome::Absent(format!("not found (no {})", dir.display()));
+    }
+    Outcome::Note(if remove {
+        "keeps its rules in its settings: remove the rule there if you added it".into()
+    } else {
+        "keeps its rules in its settings, not a file: paste the output of \
+         `pace setup --print` into the user rules there"
+            .into()
+    })
+}
+
+/// The file's text, or `None` if it does not exist.
+fn read(file: &Path) -> Result<Option<String>, String> {
+    match fs::read(file) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| format!("{} is not UTF-8 text; left alone", file.display())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("cannot read {}: {err}", file.display())),
+    }
+}
+
+/// Replaces the file's contents whole: written beside it and renamed over
+/// it, keeping its permissions. A symlink is written through, so a file kept
+/// in a dotfiles repo stays there rather than being replaced by a copy.
+fn write(file: &Path, text: &str) -> io::Result<()> {
+    let existing = fs::canonicalize(file).ok();
+    let target = existing.as_deref().unwrap_or(file);
+    let name = target.file_name().unwrap_or(OsStr::new("file"));
+    let mut temp_name = OsString::from(".");
+    temp_name.push(name);
+    temp_name.push(format!(".{}.tmp", std::process::id()));
+    let temp = target.with_file_name(temp_name);
+    let result = fs::write(&temp, text)
+        .and_then(|()| match &existing {
+            Some(existing) => fs::set_permissions(&temp, fs::metadata(existing)?.permissions()),
+            None => Ok(()),
+        })
+        .and_then(|()| fs::rename(&temp, target));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}

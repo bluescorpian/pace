@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use crate::record::Priority;
 use crate::run::{self, RunOpts};
-use crate::{bump, duration, history, init, msg, size, status, why};
+use crate::{bump, duration, history, init, msg, setup, size, status, why};
 
 const USAGE: &str = "\
 Usage: pace [OPTIONS] [--] COMMAND [ARGS...]
@@ -39,6 +39,7 @@ Usage: pace [OPTIONS] [--] COMMAND [ARGS...]
        pace why [OPTIONS] [--] COMMAND [ARGS...]
        pace history
        pace bump JOB [urgent|normal|bulk]
+       pace setup [--dry-run] [--remove] | --print
 
 Runs COMMAND once the machine has memory for it, queueing it behind other
 heavy commands until then. The command's exit status, stdin, stdout and
@@ -69,6 +70,8 @@ Commands:
   history        list recorded runs
   bump           change a waiting job's class (default urgent), so that
                  urgent work goes past
+  setup          tell this user's coding agents to run heavy commands under
+                 pace (`pace setup --help`)
 
 Environment:
   PACE=0         run the command directly, unscheduled
@@ -91,6 +94,7 @@ enum Invocation {
     Why(RunOpts),
     History,
     Bump(bump::Opts),
+    Setup(Result<setup::Opts, String>),
     Help,
     Version,
 }
@@ -109,6 +113,7 @@ pub fn main() -> ExitCode {
         Ok(Invocation::Why(opts)) => report("why", why::why(&opts)),
         Ok(Invocation::History) => report("history", history::print()),
         Ok(Invocation::Bump(opts)) => report("bump", bump::bump(&opts)),
+        Ok(Invocation::Setup(opts)) => setup::setup(opts),
         Ok(Invocation::Help) => {
             print!("{USAGE}");
             ExitCode::SUCCESS
@@ -160,6 +165,10 @@ fn parse(args: Vec<OsString>, warnings: &mut Vec<String>) -> Result<Invocation, 
         Some("init") => {
             args.next();
             return Ok(Invocation::Init(init::parse(args.collect())));
+        }
+        Some("setup") => {
+            args.next();
+            return Ok(Invocation::Setup(setup::parse(args.collect())));
         }
         Some("why") => {
             args.next();

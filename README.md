@@ -29,14 +29,25 @@ https://github.com/bluescorpian/pace, following its README:
    repository is private: use the `gh release download` route it gives.
 2. Make sure `pace --version` prints `pace <version>` from your own shell
    tool, not only from a login shell; fix PATH if it does not.
-3. If your shell runs in a sandbox, create pace's state directory and
-   allow writes to it (Settings and state section).
-4. If you are Claude Code, install the plugin:
-   `claude plugin install pace --marketplace bluescorpian/pace`.
-   Otherwise add the "Rule for agents" block to my global agent
-   instructions file (AGENTS.md or this harness's equivalent).
+3. If your shell runs in a sandbox, allow writes to pace's state
+   directory (Settings and state section); step 4 creates it.
+4. Run `pace setup`.
 Then tell me what you installed, where, and anything you could not do.
 ```
+
+`pace setup` finds the coding agents this user has, by their config
+directories, and wires each, printing a line per harness for what it did,
+skipped (and why) or did not find. `pace setup --dry-run` shows that
+without changing anything; `pace setup --remove` undoes it.
+
+| Harness | What `pace setup` does | How commands reach pace |
+| ------- | ---------------------- | ----------------------- |
+| Claude Code | Installs the [plugin](claude-code/README.md) | The plugin rewrites approved heavy Bash calls |
+| Codex, Gemini CLI, Copilot CLI, Amp, Junie | Keeps the rule in a marked block in the global instructions file | The agent follows the rule |
+| OpenCode | The same, but only if its global `AGENTS.md` exists: creating it would stop OpenCode loading `~/.claude/CLAUDE.md` | The agent follows the rule |
+| Kiro, Roo Code | Writes the rule to `pace.md` in the global rules directory | The agent follows the rule |
+| Cursor | Says to paste the rule into Cursor's settings | The agent follows the rule |
+| Scripts, CI, a person | Nothing | `pace COMMAND`, or [repo shims](#repo-shims) |
 
 In Claude Code the plugin does the rest: once Claude Code has approved a
 Bash call, from any session or subagent, the plugin runs it under pace if
@@ -45,34 +56,14 @@ pattern list), optionally after `cd DIR &&` or `timeout`, with pipes and
 redirections allowed. No rule for the agent to remember. Compound lines
 (`a && b`, `CI=1 cmd`, `bash -c`) run as typed. Its rules, options and
 known limits, including that Esc may not stop a wrapped command, are in
-[claude-code/README.md](claude-code/README.md). Other harnesses rely on
-the rule below, or on [repo shims](#repo-shims) around a repository's
-heavy steps.
+[claude-code/README.md](claude-code/README.md).
 
-| Harness | How commands reach pace |
-| ------- | ----------------------- |
-| Claude Code | The [plugin](claude-code/README.md) rewrites approved heavy Bash calls |
-| Codex, Gemini CLI, Copilot CLI, Cursor, OpenCode, Amp, others | The rule below in AGENTS.md (or the harness's file); repo shims |
-| Scripts, CI, a person | `pace COMMAND`, or repo shims |
-
-## Rule for agents
-
-For harnesses without the plugin, put this in the global agent
-instructions file (`~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, and so on):
-
-```markdown
-## Heavy commands
-
-Run test suites, typechecks, builds and lints under pace when it is
-installed (`pace --version`): `pace pnpm test`, `pace cargo build`. Wrap
-the single heavy step, not a script that runs several. A `pace: queued as
-job N` line means it is waiting for memory and starts by itself: do not
-run it again, kill it, or poll `pace status`. Exit status 124 after
-`pace: job N was stopped at its runtime limit` means pace stopped it;
-re-run with `--timeout 0` only if a long run is expected. Time in the
-queue counts toward your own command timeout: give heavy commands a long
-one, or run them in the background.
-```
+The rule the other harnesses get is
+[src/setup/rule.md](src/setup/rule.md), built into the binary so that it
+matches the version installed; `pace setup --print` prints it, for a
+harness `pace setup` does not know. Running `pace setup` after an upgrade
+replaces the block with the new version's rule and leaves the rest of the
+file as it was.
 
 ## What an agent sees
 
@@ -229,7 +220,8 @@ All state is one directory: `PACE_DIR` if set, otherwise `pace` under
 Support` on macOS, and `%LOCALAPPDATA%` on Windows. Pace creates it on
 first use, readable only by you on Linux and macOS, since recorded command
 lines can carry secrets. A sandboxed agent needs the directory created
-beforehand and allow-listed (for Claude Code, see the plugin's README).
+beforehand, which `pace setup` does, and allow-listed (for Claude Code,
+see the plugin's README).
 
 Settings go in `config.toml` in that directory. Every one is documented,
 with its default and the reason for it, in

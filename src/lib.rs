@@ -27,6 +27,7 @@ pub mod priority;
 pub mod record;
 pub mod run;
 pub mod settings;
+pub mod setup;
 pub mod size;
 pub mod status;
 pub mod store;

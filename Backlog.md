@@ -48,18 +48,15 @@ Optional: macOS signing and notarisation.
 ## Agent-first packaging
 
 Evidence: `docs/design/research/distribution.md`. The README now leads
-with a paste-in setup prompt and an AGENTS.md rule; these would make that
-setup one step and enforced. All but the first need the repo public.
+with a paste-in setup prompt that ends in `pace setup`; these would make
+that setup one step and enforced. All but the first need the repo public.
 
 - **One-step Claude Code install**: the plugin fetches the release binary
   into `${CLAUDE_PLUGIN_DATA}` on first use (or ships it in `bin/`), so
   installing the plugin is the whole setup.
-- **`pace setup`**: writes the rule for agents into each harness's global
-  instructions file as a marker-fenced block it can update or remove, and
-  installs the Claude Code plugin when `claude` is present. The rule text
-  then lives in the binary, versioned with it, not only in the README.
 - **An Agent Skill** (`SKILL.md`) for `npx skills add bluescorpian/pace`,
-  as a stub that calls the binary for its text, so it cannot drift.
+  as a stub that calls the binary for its text (`pace setup --print`), so
+  it cannot drift.
 - **Rewriting hooks beyond Claude Code**: Codex, Gemini CLI, Copilot CLI
   and Amp document shell-call rewriting; one adapter each around
   `hooks/line.ts`'s rules. OpenCode's is reported broken, Cursor's unread.
