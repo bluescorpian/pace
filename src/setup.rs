@@ -472,25 +472,36 @@ fn wire(target: &Target, dry_run: bool) -> Outcome {
         Ok(new) => new,
         Err(err) => return Outcome::Failed(format!("{shown}: {err}")),
     };
-    let others = match strip_others(target, dry_run) {
-        Ok(others) => others,
-        Err(err) => return Outcome::Failed(err),
-    };
     let done = match &old {
-        Some(old) if *old == new => {
-            return match others {
-                Some(others) => {
-                    Outcome::Done(format!("{shown} already has this version's rule; {others}"))
-                }
-                None => Outcome::Unchanged(format!("{shown} already has this version's rule")),
-            };
-        }
-        Some(old) if block::contains(old) => "updated the rule in",
-        Some(_) => "added the rule to",
-        None => "created",
+        Some(old) if *old == new => None,
+        Some(old) if block::contains(old) => Some("updated the rule in"),
+        Some(_) => Some("added the rule to"),
+        None => Some("created"),
     };
+    let Some(done) = done else {
+        // The rule is already where the harness reads it, so a copy left in
+        // its other files can go.
+        return match strip_others(target, dry_run) {
+            Ok(Some(others)) => {
+                Outcome::Done(format!("{shown} already has this version's rule; {others}"))
+            }
+            Ok(None) => Outcome::Unchanged(format!("{shown} already has this version's rule")),
+            Err(err) => Outcome::Failed(err),
+        };
+    };
+    if read_only(file) {
+        return Outcome::Skipped(format!(
+            "{shown} is read-only, so something else manages it (a Nix store or \
+             dotfiles link, say); add the rule where it is managed: `pace setup --print` \
+             prints it"
+        ));
+    }
     if dry_run {
-        return Outcome::Done(format!("would have {done} {shown}"));
+        return match strip_others(target, true) {
+            Ok(Some(others)) => Outcome::Done(format!("would have {done} {shown}; {others}")),
+            Ok(None) => Outcome::Done(format!("would have {done} {shown}")),
+            Err(err) => Outcome::Failed(err),
+        };
     }
     let written = match file.parent() {
         // A rules directory inside the harness's existing config directory.
@@ -498,10 +509,15 @@ fn wire(target: &Target, dry_run: bool) -> Outcome {
         _ => Ok(()),
     }
     .and_then(|()| write(file, &new));
-    match (written, others) {
-        (Ok(()), Some(others)) => Outcome::Done(format!("{done} {shown}; {others}")),
-        (Ok(()), None) => Outcome::Done(format!("{done} {shown}")),
-        (Err(err), _) => Outcome::Failed(format!("cannot write {shown}: {err}")),
+    if let Err(err) = written {
+        return Outcome::Failed(format!("cannot write {shown}: {err}"));
+    }
+    // Only now: until the rule is in `file`, the copy in the others is the
+    // one the harness would fall back to.
+    match strip_others(target, false) {
+        Ok(Some(others)) => Outcome::Done(format!("{done} {shown}; {others}")),
+        Ok(None) => Outcome::Done(format!("{done} {shown}")),
+        Err(err) => Outcome::Failed(format!("{done} {shown}, but {err}")),
     }
 }
 
@@ -510,21 +526,42 @@ fn wire(target: &Target, dry_run: bool) -> Outcome {
 fn strip_others(target: &Target, dry_run: bool) -> Result<Option<String>, String> {
     let mut done = vec![];
     for file in target.all.iter().filter(|file| **file != target.file) {
-        done.extend(strip(file, target.kind, dry_run)?);
+        match strip(file, target.kind, dry_run)? {
+            Stripped::Nothing => {}
+            Stripped::Done(text) => done.push(text),
+            Stripped::ReadOnly(text) => done.push(format!("skipped: {text}")),
+        }
     }
     Ok((!done.is_empty()).then(|| done.join("; ")))
 }
 
+/// What [`strip`] did to one file.
+enum Stripped {
+    /// The file holds no rule.
+    Nothing,
+    /// Took the rule out, or would have with `--dry-run`.
+    Done(String),
+    /// The file holds the rule but is read-only, so it was left alone.
+    ReadOnly(String),
+}
+
 /// Takes the rule out of `file`, deleting the file if the rule was all it
-/// held and `kind` allows it; says what was done, if anything.
-fn strip(file: &Path, kind: Kind, dry_run: bool) -> Result<Option<String>, String> {
+/// held and `kind` allows it. A read-only file is left as it is: something
+/// else manages it.
+fn strip(file: &Path, kind: Kind, dry_run: bool) -> Result<Stripped, String> {
     let shown = file.display();
     let Some(old) = read(file)? else {
-        return Ok(None);
+        return Ok(Stripped::Nothing);
     };
     let Some(new) = block::remove(&old).map_err(|err| format!("{shown}: {err}"))? else {
-        return Ok(None);
+        return Ok(Stripped::Nothing);
     };
+    if read_only(file) {
+        return Ok(Stripped::ReadOnly(format!(
+            "{shown} is read-only, so something else manages it (a Nix store or \
+             dotfiles link, say); take the rule out where it is managed"
+        )));
+    }
     let delete = new.trim().is_empty() && kind != Kind::OnlyIfPresent;
     let (done, result) = match (delete, dry_run) {
         (true, true) => ("would delete", Ok(())),
@@ -533,22 +570,29 @@ fn strip(file: &Path, kind: Kind, dry_run: bool) -> Result<Option<String>, Strin
         (false, false) => ("removed the rule from", write(file, &new)),
     };
     result.map_err(|err| format!("cannot change {shown}: {err}"))?;
-    Ok(Some(format!("{done} {shown}")))
+    Ok(Stripped::Done(format!("{done} {shown}")))
 }
 
 /// Takes the rule out of each of `target`'s files.
 fn unwire(target: &Target, dry_run: bool) -> Outcome {
-    let mut changed = vec![];
+    let (mut changed, mut skipped) = (vec![], vec![]);
     for file in &target.all {
         match strip(file, target.kind, dry_run) {
-            Ok(done) => changed.extend(done),
+            Ok(Stripped::Nothing) => {}
+            Ok(Stripped::Done(text)) => changed.push(text),
+            Ok(Stripped::ReadOnly(text)) => skipped.push(text),
             Err(err) => return Outcome::Failed(err),
         }
     }
-    if changed.is_empty() {
-        Outcome::Unchanged("no rule to remove".into())
-    } else {
-        Outcome::Done(changed.join("; "))
+    match (changed.is_empty(), skipped.is_empty()) {
+        (true, true) => Outcome::Unchanged("no rule to remove".into()),
+        (true, false) => Outcome::Skipped(skipped.join("; ")),
+        (false, true) => Outcome::Done(changed.join("; ")),
+        (false, false) => Outcome::Done(format!(
+            "{}; skipped: {}",
+            changed.join("; "),
+            skipped.join("; ")
+        )),
     }
 }
 
@@ -580,11 +624,18 @@ fn read(file: &Path) -> Result<Option<String>, String> {
     }
 }
 
+/// Whether `file`, followed through any symlink, exists and is read-only,
+/// as a home-manager or stow link into the Nix store is.
+fn read_only(file: &Path) -> bool {
+    fs::metadata(file).is_ok_and(|meta| meta.permissions().readonly())
+}
+
 /// Replaces the file's contents whole: written beside it, flushed to disk,
 /// and renamed over it, so a crash leaves the old contents or the new, never
 /// an empty file; then given the old file's permissions. A symlink is
 /// written through, so a file kept in a dotfiles repo stays there rather
-/// than being replaced by a copy. A read-only file is refused, not replaced.
+/// than being replaced by a copy. A read-only file is refused, not replaced;
+/// callers check [`read_only`] first, to skip it rather than fail.
 /// No temporary file is left behind.
 fn write(file: &Path, text: &str) -> io::Result<()> {
     let existing = fs::canonicalize(file).ok();
