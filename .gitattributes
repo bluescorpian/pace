@@ -3,3 +3,5 @@ scripts/gate text eol=lf
 src/shim/* text eol=lf
 # The rule `pace setup` writes: it takes each target file's line endings.
 src/setup/rule.md text eol=lf
+# Run by sh from a checkout too, Git Bash on Windows included.
+install.sh text eol=lf

@@ -24,9 +24,10 @@ Paste this into your coding agent:
 ```text
 Install pace, a machine-wide queue for heavy dev commands, from
 https://github.com/bluescorpian/pace, following its README:
-1. Install the binary per the Install section, picking the archive for
-   this OS and CPU (`uname -m`). If release downloads fail with 404, the
-   repository is private: use the `gh release download` route it gives.
+1. Install the binary with the Install section's one-line installer
+   (`install.sh`, or `install.ps1` on Windows). If its downloads fail with
+   404, the repository is private: use the `gh release download` route
+   that section gives.
 2. Make sure `pace --version` prints `pace <version>` from your own shell
    tool, not only from a login shell; fix PATH if it does not.
 3. If your shell runs in a sandbox, allow writes to pace's state
@@ -64,6 +65,12 @@ matches the version installed; `pace setup --print` prints it, for a
 harness `pace setup` does not know. Running `pace setup` after an upgrade
 replaces the block with the new version's rule and leaves the rest of the
 file as it was.
+
+In a harness that loads [Agent Skills](https://agentskills.io), `npx
+skills add bluescorpian/pace` installs [a skill](skills/pace/SKILL.md)
+that holds no rule of its own: it has the agent print the installed
+binary's (`pace setup --print`) and suggests `pace setup`, or points to
+Install when pace is missing.
 
 ## What an agent sees
 
@@ -115,8 +122,31 @@ Why each of these went the way it did, and what was rejected:
 
 ## Install
 
-Each [release](https://github.com/bluescorpian/pace/releases) has an
-archive per platform, with a `.sha256` file beside it:
+**One line**, on Linux and macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/bluescorpian/pace/main/install.sh | sh
+```
+
+and on Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/bluescorpian/pace/main/install.ps1 | iex
+```
+
+Each picks this machine's archive from the latest release, checks it
+against its `.sha256` (an integrity check against a damaged download: the
+checksum comes from the same place as the archive, so it proves nothing
+about who published it), and installs `pace` to `~/.local/bin` (Windows:
+`%LOCALAPPDATA%\Programs\pace`, added to the user `Path`). It needs no
+root and edits no shell startup file: it warns if the directory is not on
+`PATH`. `PACE_VERSION=0.1.0` installs that release instead and
+`PACE_INSTALL_DIR` picks the directory; the rest are in the scripts'
+headers ([install.sh](install.sh), [install.ps1](install.ps1)). These work
+only once the repository is public; until then, use the `gh` route below.
+
+**By hand**: each [release](https://github.com/bluescorpian/pace/releases)
+has an archive per platform, with a `.sha256` file beside it:
 
 | Platform              | Archive                                   |
 | --------------------- | ----------------------------------------- |
@@ -148,13 +178,24 @@ $archive = "pace-x86_64-pc-windows-msvc.zip"
 if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne (Get-Content "$archive.sha256").Split(' ')[0]) { throw "checksum mismatch" }
 $dir = "$env:LOCALAPPDATA\Programs\pace"
 Expand-Archive $archive -DestinationPath $dir -Force
-[Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ";$dir", 'User')
+# Add $dir to the user Path, kept unexpanded (REG_EXPAND_SZ), once;
+# clearing an unset variable tells Explorer the environment changed.
+$key = Get-Item HKCU:\Environment
+$path = @($key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') -split ';' -ne '')
+if ($path -notcontains $dir) {
+  Set-ItemProperty $key.PSPath Path (($path + $dir) -join ';') -Type ExpandString
+  [Environment]::SetEnvironmentVariable('PACE_INSTALL_UNUSED', $null, 'User')
+}
 ```
 
 Then open a new terminal.
 
 **Nix**: `nix profile add github:bluescorpian/pace`, or `nix run
 github:bluescorpian/pace -- pnpm test`. The flake builds from source.
+
+**cargo-binstall**: `cargo binstall --git
+https://github.com/bluescorpian/pace pace` installs the release archive
+for the version on `main` (metadata in `Cargo.toml`), without building.
 
 **From source**, with a Rust toolchain:
 `cargo install --locked --git https://github.com/bluescorpian/pace`.
@@ -165,8 +206,9 @@ the archives with `gh release download --repo bluescorpian/pace --pattern
 (`git+ssh://git@github.com/bluescorpian/pace`,
 `ssh://git@github.com/bluescorpian/pace`).
 
-Check it with `pace --version`. The release workflow runs these same steps
-on fresh Linux, macOS and Windows machines before each release
+Check it with `pace --version`. The release workflow runs the by-hand
+steps and the one-line installers, against the archives it has just
+built, on fresh Linux, macOS and Windows machines before each release
 (`.github/workflows/release.yml`).
 
 ## Use

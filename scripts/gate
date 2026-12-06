@@ -1,7 +1,7 @@
 #!/bin/sh
 # The done gate: formatting, lints (warnings denied) for this host and,
 # without linking, for the other CI operating systems, then the tests and
-# the lints of the CI workflow and the shell shim, and the mod's line
+# the lints of the CI workflow and the shell scripts, and the mod's line
 # tests. Run it in the dev shell:
 # nix develop -c scripts/gate
 set -eu
@@ -16,6 +16,6 @@ for target in x86_64-pc-windows-msvc aarch64-apple-darwin; do
 done
 cargo test --locked
 actionlint
-shellcheck src/shim/pace.sh
+shellcheck src/shim/pace.sh install.sh
 # The mod's line parser (pure TypeScript; Node strips the types).
 node --test tests/mod/line.test.ts

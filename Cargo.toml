@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "A machine-wide scheduler for heavy developer commands"
 license = "MIT"
+repository = "https://github.com/bluescorpian/pace"
 publish = false
 
 [dependencies]
@@ -27,3 +28,16 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
+
+# cargo-binstall (`cargo binstall --git https://github.com/bluescorpian/pace
+# pace`) fetches the release archives as release.yml names and packs them,
+# pace at the top. Not on QuickInstall, so it is not asked.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "{ bin }{ binary-ext }"
+disabled-strategies = ["quick-install"]
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }.zip"
+pkg-fmt = "zip"

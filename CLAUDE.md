@@ -9,7 +9,7 @@ Design and its reasons, by decision number (code cites "decision N"):
 `nix develop -c scripts/gate`: fmt check, clippy with warnings denied for
 this host and, check-only, for `x86_64-pc-windows-msvc` and
 `aarch64-apple-darwin`, the tests (the mod's `line.ts` under Node), actionlint, and shellcheck on the
-shell shim. The toolchain and its cross targets are pinned in
+shell shim and `install.sh`. The toolchain and its cross targets are pinned in
 `rust-toolchain.toml`, which both the flake and CI's rustup read. CI
 (`.github/workflows/ci.yml`) runs on Linux, macOS and Windows on every
 push to `origin`; the local gate only type-checks macOS and Windows, so
@@ -20,8 +20,10 @@ OS-specific code is verified by pushing its branch and reading that run.
 `.github/workflows/release.yml` builds the archives on a `v*` tag, or on
 `workflow_dispatch` from any branch (artifacts only, no release). Its
 `install` job installs them with the README's Install steps and runs
-`scripts/release-smoke.py` on fresh runners: a
-change to either the archive names or those steps changes both files.
+`scripts/release-smoke.py` on fresh runners, then installs again with
+`install.sh` / `install.ps1` and checks both installs match: a change to
+the archive names or the install steps changes the README, the scripts
+and the workflow together.
 
 ## Durable facts
 
