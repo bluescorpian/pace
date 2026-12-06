@@ -19,6 +19,7 @@ pub mod guard;
 pub mod history;
 pub mod identity;
 pub mod init;
+pub mod json;
 pub mod measure;
 pub mod msg;
 pub mod order;

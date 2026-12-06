@@ -22,22 +22,27 @@
 //!
 //! An unknown flag is then read as taking no value, `--flag=VALUE` as one
 //! argument. Only an invocation with no command at all is a usage error.
+//!
+//! `--json` (decision 32) is one such flag: `pace status` and `pace history`
+//! take it as their only argument, and `pace why` among its flags, before
+//! the command. The run form warns that it is ignored.
 
 use std::ffi::OsString;
 use std::process::ExitCode;
 
 use std::time::Duration;
 
+use crate::json::Format;
 use crate::record::Priority;
 use crate::run::{self, RunOpts};
 use crate::{bump, duration, history, init, msg, setup, size, status, why};
 
 const USAGE: &str = "\
 Usage: pace [OPTIONS] [--] COMMAND [ARGS...]
-       pace status
+       pace status [--json]
        pace init [--force] sh|cmd|node [PATH]
-       pace why [OPTIONS] [--] COMMAND [ARGS...]
-       pace history
+       pace why [OPTIONS] [--json] [--] COMMAND [ARGS...]
+       pace history [--json]
        pace bump JOB [urgent|normal|bulk]
        pace setup [--dry-run] [--remove] | --print
 
@@ -73,6 +78,9 @@ Commands:
   setup          tell this user's coding agents to run heavy commands under
                  pace (`pace setup --help`)
 
+--json after status, why or history writes one JSON document on stdout in
+place of the text, with a schema `version` field first.
+
 Environment:
   PACE=0         run the command directly, unscheduled
   PACE_DIR       state directory (default: the OS's per-user state directory)
@@ -89,10 +97,10 @@ const VALUE_FLAGS: [&str; 4] = ["--mem", "--name", "--priority", "--timeout"];
 
 enum Invocation {
     Run(RunOpts),
-    Status,
+    Status(Format),
     Init(Result<init::Opts, String>),
-    Why(RunOpts),
-    History,
+    Why(RunOpts, Format),
+    History(Format),
     Bump(bump::Opts),
     Setup(Result<setup::Opts, String>),
     Help,
@@ -108,10 +116,10 @@ pub fn main() -> ExitCode {
     }
     match parsed {
         Ok(Invocation::Run(opts)) => run::run(opts),
-        Ok(Invocation::Status) => report("status", status::status()),
+        Ok(Invocation::Status(format)) => report("status", status::status(format)),
         Ok(Invocation::Init(opts)) => init::init(opts),
-        Ok(Invocation::Why(opts)) => report("why", why::why(&opts)),
-        Ok(Invocation::History) => report("history", history::print()),
+        Ok(Invocation::Why(opts, format)) => report("why", why::why(&opts, format)),
+        Ok(Invocation::History(format)) => report("history", history::print(format)),
         Ok(Invocation::Bump(opts)) => report("bump", bump::bump(&opts)),
         Ok(Invocation::Setup(opts)) => setup::setup(opts),
         Ok(Invocation::Help) => {
@@ -150,16 +158,21 @@ fn parse(args: Vec<OsString>, warnings: &mut Vec<String>) -> Result<Invocation, 
     match first.as_deref() {
         Some(sub @ ("status" | "history")) => {
             args.next();
+            let mut format = Format::Text;
+            if args.peek().is_some_and(|a| a == "--json") {
+                args.next();
+                format = Format::Json;
+            }
             if let Some(extra) = args.next() {
                 return Err(format!(
-                    "{sub} takes no arguments, got `{}`",
+                    "{sub} takes only --json, got `{}`",
                     extra.to_string_lossy()
                 ));
             }
             return Ok(if sub == "status" {
-                Invocation::Status
+                Invocation::Status(format)
             } else {
-                Invocation::History
+                Invocation::History(format)
             });
         }
         Some("init") => {
@@ -172,8 +185,9 @@ fn parse(args: Vec<OsString>, warnings: &mut Vec<String>) -> Result<Invocation, 
         }
         Some("why") => {
             args.next();
-            return match run_args(args, warnings) {
-                Ok(Invocation::Run(opts)) => Ok(Invocation::Why(opts)),
+            let mut format = Format::Text;
+            return match run_args(args, warnings, Some(&mut format)) {
+                Ok(Invocation::Run(opts)) => Ok(Invocation::Why(opts, format)),
                 Err(err) => Err(format!("why: {err}")),
                 other => other,
             };
@@ -186,7 +200,7 @@ fn parse(args: Vec<OsString>, warnings: &mut Vec<String>) -> Result<Invocation, 
         }
         _ => {}
     }
-    run_args(args, warnings)
+    run_args(args, warnings, None)
 }
 
 /// The tool's flags, then the command.
@@ -198,10 +212,12 @@ struct Flags {
     priority: Option<Priority>,
 }
 
-/// Parses the run form: flags, then the command.
+/// Parses the run form: flags, then the command. `format` is where `pace
+/// why` takes `--json`; the run form has none, and warns that it is ignored.
 fn run_args(
     mut args: impl Iterator<Item = OsString>,
     warnings: &mut Vec<String>,
+    mut format: Option<&mut Format>,
 ) -> Result<Invocation, String> {
     let mut flags = Flags::default();
     while let Some(arg) = args.next() {
@@ -210,6 +226,12 @@ fn run_args(
             "--" => return command(args.collect(), flags),
             "-h" | "--help" => return Ok(Invocation::Help),
             "-V" | "--version" => return Ok(Invocation::Version),
+            "--json" => match format.as_deref_mut() {
+                Some(format) => *format = Format::Json,
+                None => warnings.push(
+                    "--json is for `pace status`, `pace why` and `pace history`; ignored".into(),
+                ),
+            },
             _ if VALUE_FLAGS.contains(&text) => {
                 let Some(value) = args.next() else {
                     return Err(format!("{text} needs a value, and no command was given"));
@@ -252,6 +274,7 @@ fn flag(name: &str, value: &str, flags: &mut Flags, warnings: &mut Vec<String>) 
             Ok(timeout) => flags.timeout = Some(timeout),
             Err(err) => warnings.push(format!("--timeout ignored: {err}")),
         },
+        "--json" => warnings.push("--json takes no value; ignored".into()),
         _ if VALUE_FLAGS.contains(&name) => {
             warnings.push(format!("{name} is not in this version of pace; ignored"))
         }

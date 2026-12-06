@@ -1,10 +1,14 @@
-//! `pace status`: running and waiting jobs, on stdout (decision 30).
+//! `pace status`: running and waiting jobs, on stdout (decision 30), as text
+//! or, with `--json`, as the [`Status`] document (decision 32).
 
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::time::Duration;
 
+use serde::Serialize;
+
 use crate::capacity::{self, Capacity};
+use crate::json::{self, Format};
 use crate::msg;
 use crate::order;
 use crate::paths;
@@ -13,7 +17,7 @@ use crate::settings::Settings;
 use crate::size;
 use crate::store::{Entry, Owner, Store};
 
-pub fn status() -> Result<(), String> {
+pub fn status(format: Format) -> Result<(), String> {
     let dir = paths::state_dir()?;
     let store = Store::open(&dir)
         .map_err(|err| format!("cannot use state directory {}: {err}", dir.display()))?;
@@ -41,6 +45,9 @@ pub fn status() -> Result<(), String> {
         .iter()
         .map(|entry| Job::new(entry, now, stale_ms, &settings))
         .collect();
+    if format == Format::Json {
+        return json::print(&Status::new(now, &memory, &jobs));
+    }
     let out = text(&memory, &jobs, now);
     io::stdout()
         .write_all(out.as_bytes())
@@ -57,7 +64,8 @@ struct Memory {
 }
 
 /// What `pace status` adds to a job's state, the first that applies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 enum Note {
     /// Waiting, but its wrapper has not refreshed its record within
     /// `stale_after_secs`.
@@ -70,21 +78,40 @@ enum Note {
     WrapperGone,
 }
 
-/// One running or waiting job as `pace status` reports it.
+/// One running or waiting job as `pace status` reports it, and as each
+/// element of the document's `jobs`.
+#[derive(Serialize)]
 struct Job {
+    /// The job's number: what `pace bump` takes.
+    #[serde(rename = "id")]
     seq: u64,
+    /// `waiting`, `running`, or `unknown` (a state from a newer version,
+    /// counted as holding its memory).
     state: State,
+    /// `stale`, `starved`, `fast_lane` (waiting jobs) or `wrapper_gone`
+    /// (running ones): the first that applies, as the text adds it in
+    /// parentheses; null for none.
     note: Option<Note>,
-    /// Its class now: a waiting job's raised by its wait (decision 21).
+    /// Its class now, `urgent`, `normal` or `bulk`: a waiting job's raised
+    /// by its wait (decision 21).
     class: Priority,
-    /// The class it was given, when its wait has raised it since.
+    /// The class it was given, when its wait has raised it since; else
+    /// null.
     aged_from: Option<Priority>,
+    /// Memory it is expected to need, in bytes.
     expected_mem: u64,
+    /// Its last measured memory, in bytes; null until measured.
     measured_mem: Option<u64>,
+    /// When it joined the queue, in ms since the Unix epoch.
     arrived_ms: u64,
+    /// When it started, in ms since the Unix epoch; null while waiting.
     started_ms: Option<u64>,
-    /// The job's root process once started, else its wrapper.
+    /// Its root process once started, else its wrapper (the `pace`
+    /// process).
     pid: u32,
+    /// The directory it runs in.
+    cwd: String,
+    /// The command line as typed after pace's own flags.
     command: Vec<String>,
 }
 
@@ -115,7 +142,55 @@ impl Job {
             arrived_ms: r.arrived_ms,
             started_ms: r.started_ms,
             pid: r.root.map_or(r.wrapper.pid, |root| root.pid),
+            cwd: r.cwd.clone(),
             command: r.command.clone(),
+        }
+    }
+}
+
+/// `pace status --json`: the version (see [`crate::json`]), then these
+/// fields.
+#[derive(Serialize)]
+struct Status<'a> {
+    /// When the report was made, in ms since the Unix epoch: the clock
+    /// `arrived_ms` and `started_ms` are on.
+    now_ms: u64,
+    memory: MemoryJson,
+    /// Running and waiting jobs, by job number.
+    jobs: &'a [Job],
+}
+
+/// The document's `memory`.
+#[derive(Serialize)]
+struct MemoryJson {
+    /// Memory available to new work, in bytes; null when it cannot be read.
+    available: Option<u64>,
+    /// Physical memory, in bytes; null when it cannot be read.
+    total: Option<u64>,
+    /// Why memory cannot be read; else null.
+    error: Option<String>,
+    /// Memory promised to running jobs and not yet in use, in bytes.
+    promised: u64,
+    /// Jobs holding memory: every job not waiting.
+    running_jobs: usize,
+}
+
+impl<'a> Status<'a> {
+    fn new(now_ms: u64, memory: &Memory, jobs: &'a [Job]) -> Status<'a> {
+        let (cap, error) = match &memory.capacity {
+            Ok(cap) => (Some(*cap), None),
+            Err(err) => (None, Some(err.clone())),
+        };
+        Status {
+            now_ms,
+            memory: MemoryJson {
+                available: cap.map(|c| c.available),
+                total: cap.map(|c| c.total),
+                error,
+                promised: memory.promised,
+                running_jobs: memory.running_jobs,
+            },
+            jobs,
         }
     }
 }

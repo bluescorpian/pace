@@ -84,6 +84,10 @@ file as it was.
   inside the outer job's place.
 - `PACE=0` turns it all off: pace, the shims and the plugin run commands
   as typed.
+- `pace status --json`, `pace why --json COMMAND` and `pace history --json`
+  give the queue, a verdict and recorded runs as one JSON document, with a
+  schema `version`; the fields are documented in `src/status.rs`,
+  `src/why.rs` and `src/history.rs`.
 
 ## How it decides
 

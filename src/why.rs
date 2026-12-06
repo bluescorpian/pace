@@ -2,20 +2,27 @@
 //! with the numbers, on stdout (decision 30). It starts nothing and records
 //! nothing: it takes the place of a new arrival at the back of the queue and
 //! puts it to the same reservation and guards a real one would meet.
+//!
+//! With `--json` it writes the [`WhyJson`] document instead (decision 32).
 
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::time::Duration;
 
+use serde::Serialize;
+
 use crate::capacity::{self, Capacity};
 use crate::cpu::{self, Budget, CpuRule, Reading};
-use crate::decide::{Decision, decide};
+use crate::decide::{CpuWait, Decision, Waiting, decide};
+use crate::estimate::{LimitFrom, MemFrom};
 use crate::guard::{self, Held, Verdict};
+use crate::identity::Tier;
+use crate::json::{self, Format};
 use crate::msg;
 use crate::order;
 use crate::paths;
-use crate::priority;
-use crate::record::{ProcId, Record, State, now_ms};
+use crate::priority::{self, ClassFrom};
+use crate::record::{Priority, ProcId, Record, State, now_ms};
 use crate::run::{
     Plan, RunOpts, Why, describe_cores, describe_duration, describe_held, describe_limit,
     describe_mem,
@@ -24,7 +31,7 @@ use crate::settings::Settings;
 use crate::size;
 use crate::store::Store;
 
-pub fn why(opts: &RunOpts) -> Result<(), String> {
+pub fn why(opts: &RunOpts, format: Format) -> Result<(), String> {
     let dir = paths::state_dir()?;
     let store = Store::open(&dir)
         .map_err(|err| format!("cannot use state directory {}: {err}", dir.display()))?;
@@ -75,6 +82,9 @@ pub fn why(opts: &RunOpts) -> Result<(), String> {
         budget,
         outcome,
     };
+    if format == Format::Json {
+        return json::print(&WhyJson::new(&report, &settings));
+    }
     let out = text(&report, &settings);
     io::stdout()
         .write_all(out.as_bytes())
@@ -237,4 +247,418 @@ fn text(report: &Report, settings: &Settings) -> String {
     };
     writeln!(out, "{verdict}").ok();
     out
+}
+
+/// `pace why --json`: the version (see [`crate::json`]), then these fields:
+/// what the text says, line for line.
+#[derive(Serialize)]
+struct WhyJson<'a> {
+    /// The command line as typed after pace's own flags.
+    command: &'a [String],
+    /// Its `--name`; null if none.
+    name: Option<&'a str>,
+    /// The directory it would run in.
+    cwd: &'a str,
+    /// Its repository (git common directory, or `cwd` outside git).
+    repo: Option<&'a str>,
+    /// `cwd` relative to its worktree's top, `/`-separated; `.` at the top.
+    repo_dir: Option<&'a str>,
+    class: ClassJson<'a>,
+    /// Null when no success is recorded: it then follows those with one in
+    /// its class.
+    expected_duration: Option<DurationJson>,
+    /// Whether it would take the fast lane (decision 23).
+    fast_lane: bool,
+    expected_mem: MemJson,
+    cores: CoresJson,
+    runtime_limit: LimitJson,
+    memory: MemoryJson,
+    cpu: CpuJson,
+    pressure: PressureJson,
+    /// `start` or `wait`.
+    verdict: VerdictName,
+    /// Why it would wait; null if it would start.
+    wait: Option<WaitJson>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum VerdictName {
+    Start,
+    Wait,
+}
+
+/// The document's `class`.
+#[derive(Serialize)]
+struct ClassJson<'a> {
+    /// `urgent`, `normal` or `bulk`.
+    class: Priority,
+    /// `flag` (`--priority`), `env` (`PACE_PRIORITY`), `pattern` (a
+    /// `[[priority]]` pattern in config.toml) or `default`.
+    from: &'static str,
+    /// The pattern, when `from` is `pattern`; else null.
+    pattern: Option<&'a str>,
+}
+
+/// The document's `expected_duration`: the median of recent successes.
+#[derive(Serialize)]
+struct DurationJson {
+    ms: u64,
+    /// How many successes the median is of.
+    runs: usize,
+    /// Where they ran: `dir` (this directory), `repo` (another worktree of
+    /// its repository) or `program` (the same program elsewhere).
+    tier: Tier,
+}
+
+/// The document's `expected_mem`.
+#[derive(Serialize)]
+struct MemJson {
+    bytes: u64,
+    /// `flag` (`--mem`), `history` (the `mem_percentile` of recent peaks)
+    /// or `default` (never seen).
+    from: &'static str,
+    /// How many runs' peaks, when `from` is `history`; else null.
+    runs: Option<usize>,
+    /// Where they ran, when `from` is `history` (as in
+    /// `expected_duration`); else null.
+    tier: Option<Tier>,
+}
+
+/// The document's `cores`.
+#[derive(Serialize)]
+struct CoresJson {
+    /// The mean of the cores its recent runs used on average; null if
+    /// never seen.
+    typical: Option<f64>,
+    /// How many runs the mean is of; null if never seen.
+    runs: Option<usize>,
+    /// Where they ran (as in `expected_duration`); null if never seen.
+    tier: Option<Tier>,
+    /// The cores it would book under the reserve rule; null under the
+    /// others, or when the cores are unknown.
+    books: Option<u32>,
+}
+
+/// The document's `runtime_limit` (decision 24).
+#[derive(Serialize)]
+struct LimitJson {
+    /// The limit in ms; null for none (`--timeout 0`).
+    ms: Option<u64>,
+    /// `flag` (`--timeout` or `PACE_TIMEOUT`), `history` (`limit_factor`
+    /// times the longest recent run), `after_stops` (no success, but runs
+    /// stopped at their limit) or `ceiling` (nothing recorded).
+    from: &'static str,
+    /// Where the runs it comes from ran, for `history` and `after_stops`;
+    /// else null.
+    tier: Option<Tier>,
+    /// The longest of those runs, in ms; else null.
+    longest_ms: Option<u64>,
+    /// For `history`: whether that run was stopped at its limit; else
+    /// null.
+    stopped: Option<bool>,
+    /// For `history`: whether stops had raised the limit past its cap, so
+    /// that it is the cap; else null.
+    capped: Option<bool>,
+}
+
+/// The document's `memory`.
+#[derive(Serialize)]
+struct MemoryJson {
+    /// Memory available to new work, in bytes.
+    available: u64,
+    /// Physical memory, in bytes.
+    total: u64,
+    /// Memory promised to running jobs and not yet in use, in bytes.
+    promised: u64,
+    /// Jobs holding memory: every job not waiting.
+    running_jobs: usize,
+}
+
+/// The document's `cpu` (decision 16).
+#[derive(Serialize)]
+struct CpuJson {
+    /// The `cpu_rule` setting: `reserve`, `live` or `off`.
+    rule: CpuRule,
+    /// Whether CPU takes part in the decision: false when the rule is off,
+    /// the cores are unknown, or the live rule has no reading of use.
+    active: bool,
+    /// Cores pace's jobs can run on; null when unknown.
+    cores: Option<u32>,
+    /// Under the reserve rule, the cores running jobs book; else null.
+    booked: Option<f64>,
+    /// Under the live rule, the cores in use machine-wide; else null.
+    busy: Option<f64>,
+    /// Under the live rule, `busy` plus jobs that have just started; else
+    /// null.
+    counted: Option<f64>,
+    /// Under the live rule, the use in cores from which starts wait; else
+    /// null.
+    line: Option<f64>,
+}
+
+/// The document's `pressure` (decision 12).
+#[derive(Serialize)]
+struct PressureJson {
+    /// Memory pressure in percent; null where the OS gives no reading, and
+    /// that guard does not act.
+    pct: Option<f64>,
+    /// Starts are blocked from this pressure, in percent ...
+    threshold_pct: f64,
+    /// ... while available memory is under this many bytes.
+    floor: u64,
+}
+
+/// The document's `wait`: why it would wait, with the numbers.
+#[derive(Serialize)]
+struct WaitJson {
+    #[serde(flatten)]
+    reason: Reason,
+    /// When a guard holds it with nothing else running: the longest it
+    /// would be held, in seconds (`lone_hold_secs`). Else null.
+    at_most_secs: Option<u64>,
+}
+
+/// `reason` names why it would wait; the other fields depend on it.
+#[derive(Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+enum Reason {
+    /// Its memory does not fit. `need` and `free` are bytes; `free` is
+    /// what is left once running jobs' promises and the waiters ahead of it
+    /// are counted, negative when promises exceed what is available.
+    Memory {
+        need: u64,
+        free: i64,
+        running_jobs: usize,
+        ahead: usize,
+    },
+    /// It fits, but would delay job `starved_job`, which has waited past
+    /// the starvation limit (decision 22).
+    Starvation { starved_job: u64, ahead: usize },
+    /// Memory fits, but under the reserve rule it books `need` cores and
+    /// only `free` of `cores` are not booked.
+    CpuReserve {
+        need: f64,
+        free: f64,
+        cores: u32,
+        running_jobs: usize,
+        ahead: usize,
+    },
+    /// Memory fits, but under the live rule `counted` cores (`busy` in use,
+    /// plus jobs that have just started) are at or over `line`.
+    CpuLive {
+        busy: f64,
+        counted: f64,
+        line: f64,
+        ahead: usize,
+    },
+    /// The pressure guard: pressure `pct` is at or over `threshold_pct`
+    /// with `available` bytes available, under the `floor` in bytes.
+    Pressure {
+        pct: f64,
+        threshold_pct: f64,
+        available: u64,
+        floor: u64,
+    },
+    /// A job never seen before started `ago_ms` ago, and such starts are
+    /// `spacing_ms` apart (decision 12).
+    ColdSpacing { ago_ms: u64, spacing_ms: u64 },
+}
+
+fn ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+impl Reason {
+    fn of_held(held: &Held) -> Reason {
+        match *held {
+            Held::Pressure {
+                pct,
+                threshold,
+                available,
+                floor,
+            } => Reason::Pressure {
+                pct,
+                threshold_pct: threshold,
+                available,
+                floor,
+            },
+            Held::ColdSpacing { ago, spacing } => Reason::ColdSpacing {
+                ago_ms: ms(ago),
+                spacing_ms: ms(spacing),
+            },
+        }
+    }
+
+    /// The same precedence as [`Why::describe`].
+    fn of_waiting(waiting: &Waiting) -> Reason {
+        let Waiting {
+            need,
+            free,
+            running,
+            ahead,
+            starved,
+            cpu,
+        } = *waiting;
+        match (starved, cpu) {
+            (Some(starved_job), _) => Reason::Starvation { starved_job, ahead },
+            (None, Some(CpuWait::Reserve { need, free, cores })) => Reason::CpuReserve {
+                need,
+                free,
+                cores,
+                running_jobs: running,
+                ahead,
+            },
+            (
+                None,
+                Some(CpuWait::Live {
+                    busy,
+                    counted,
+                    line,
+                }),
+            ) => Reason::CpuLive {
+                busy,
+                counted,
+                line,
+                ahead,
+            },
+            (None, None) => Reason::Memory {
+                need,
+                free: i64::try_from(free).unwrap_or(if free < 0 { i64::MIN } else { i64::MAX }),
+                running_jobs: running,
+                ahead,
+            },
+        }
+    }
+}
+
+impl<'a> WhyJson<'a> {
+    fn new(report: &'a Report, settings: &Settings) -> WhyJson<'a> {
+        let Report {
+            plan,
+            capacity,
+            pressure,
+            reading,
+            budget,
+            ..
+        } = report;
+        let id = &plan.identity;
+        let (from, pattern) = match &plan.class.from {
+            ClassFrom::Flag => ("flag", None),
+            ClassFrom::Env => ("env", None),
+            ClassFrom::Pattern(pattern) => ("pattern", Some(pattern.as_str())),
+            ClassFrom::Default => ("default", None),
+        };
+        let expected_mem = match plan.mem.from {
+            MemFrom::Flag => ("flag", None, None),
+            MemFrom::History { tier, runs } => ("history", Some(runs), Some(tier)),
+            MemFrom::Default => ("default", None, None),
+        };
+        let runtime_limit = match plan.limit.from {
+            LimitFrom::Flag => ("flag", None, None, None, None),
+            LimitFrom::History {
+                tier,
+                longest,
+                stopped,
+                capped,
+            } => (
+                "history",
+                Some(tier),
+                Some(ms(longest)),
+                Some(stopped),
+                Some(capped),
+            ),
+            LimitFrom::AfterStops { tier, longest } => {
+                ("after_stops", Some(tier), Some(ms(longest)), None, None)
+            }
+            LimitFrom::Ceiling => ("ceiling", None, None, None, None),
+        };
+        let known = reading.cores > 0;
+        let (line, _) = budget.line();
+        let reserve = settings.cpu_rule == CpuRule::Reserve && known;
+        let live = settings.cpu_rule == CpuRule::Live && known && reading.busy.is_some();
+        let (verdict, wait) = match &report.outcome {
+            Outcome::Start => (VerdictName::Start, None),
+            Outcome::Wait(why) => {
+                let reason = match why {
+                    Why::Memory(waiting) => Reason::of_waiting(waiting),
+                    Why::Guard(held) => Reason::of_held(held),
+                };
+                (
+                    VerdictName::Wait,
+                    Some(WaitJson {
+                        reason,
+                        at_most_secs: None,
+                    }),
+                )
+            }
+            Outcome::LoneHold(held) => (
+                VerdictName::Wait,
+                Some(WaitJson {
+                    reason: Reason::of_held(held),
+                    at_most_secs: Some(settings.lone_hold_secs),
+                }),
+            ),
+        };
+        WhyJson {
+            command: &id.command,
+            name: id.name.as_deref(),
+            cwd: &id.cwd,
+            repo: id.repo.as_deref(),
+            repo_dir: id.rel.as_deref(),
+            class: ClassJson {
+                class: plan.class.class,
+                from,
+                pattern,
+            },
+            expected_duration: plan.duration.map(|d| DurationJson {
+                ms: ms(d.duration),
+                runs: d.runs,
+                tier: d.tier,
+            }),
+            fast_lane: report.fast_lane,
+            expected_mem: MemJson {
+                bytes: plan.mem.bytes,
+                from: expected_mem.0,
+                runs: expected_mem.1,
+                tier: expected_mem.2,
+            },
+            cores: CoresJson {
+                typical: plan.cores.map(|c| c.cores),
+                runs: plan.cores.map(|c| c.runs),
+                tier: plan.cores.map(|c| c.tier),
+                books: reserve.then(|| cpu::booking(plan.cores.map(|c| c.cores), reading.cores)),
+            },
+            runtime_limit: LimitJson {
+                ms: plan.limit.after.map(ms),
+                from: runtime_limit.0,
+                tier: runtime_limit.1,
+                longest_ms: runtime_limit.2,
+                stopped: runtime_limit.3,
+                capped: runtime_limit.4,
+            },
+            memory: MemoryJson {
+                available: capacity.available,
+                total: capacity.total,
+                promised: report.promised,
+                running_jobs: report.running_jobs,
+            },
+            cpu: CpuJson {
+                rule: settings.cpu_rule,
+                active: budget.active(),
+                cores: known.then_some(reading.cores),
+                booked: reserve.then(|| f64::from(reading.cores) - budget.free),
+                busy: live.then_some(reading.busy).flatten(),
+                counted: live.then_some(line - budget.free),
+                line: live.then_some(line),
+            },
+            pressure: PressureJson {
+                pct: *pressure,
+                threshold_pct: settings.pressure_pct,
+                floor: guard::pressure_floor(*capacity, settings),
+            },
+            verdict,
+            wait,
+        }
+    }
 }

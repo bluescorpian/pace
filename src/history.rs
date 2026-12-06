@@ -196,9 +196,69 @@ fn private_file(path: &Path, append: bool) -> io::Result<fs::File> {
         .open(path)
 }
 
+/// `pace history --json`: the version (see [`crate::json`]), then `runs`.
+/// A view of each run rather than the [`Run`] itself, so that the history
+/// file's format and this output can change apart.
+#[derive(Serialize)]
+struct HistoryJson<'a> {
+    /// Every recorded run, oldest first.
+    runs: Vec<RunJson<'a>>,
+}
+
+/// One element of `runs`.
+#[derive(Serialize)]
+struct RunJson<'a> {
+    /// When the run ended, in ms since the Unix epoch.
+    ended_ms: u64,
+    /// Its exit code; null if it died by a signal, or was not recorded.
+    exit_code: Option<i32>,
+    /// The signal that ended it, on Unix; else null.
+    signal: Option<i32>,
+    /// Whether pace stopped it at its runtime limit (exit 124); null if
+    /// not recorded.
+    timed_out: Option<bool>,
+    /// How long it waited in the queue, in ms; null if not recorded.
+    wait_ms: Option<u64>,
+    /// How long it ran, in ms.
+    duration_ms: u64,
+    /// Its process tree's peak memory, in bytes; null if not measured.
+    peak_mem: Option<u64>,
+    /// The cores it used on average (CPU time over wall time); null if not
+    /// measured.
+    mean_cores: Option<f64>,
+    /// The most cores it used over one sampling interval; null if not
+    /// measured.
+    peak_cores: Option<f64>,
+    /// The directory it ran in.
+    cwd: &'a str,
+    /// The command line as typed after pace's own flags.
+    command: &'a [String],
+    /// Its `--name`; null if none.
+    name: Option<&'a str>,
+}
+
+impl<'a> RunJson<'a> {
+    fn new(run: &'a Run) -> RunJson<'a> {
+        RunJson {
+            ended_ms: run.ended_ms,
+            exit_code: run.exit_code,
+            signal: run.signal,
+            timed_out: run.timed_out,
+            wait_ms: run.wait_ms,
+            duration_ms: run.duration_ms,
+            peak_mem: run.peak_mem,
+            mean_cores: run.mean_cores,
+            peak_cores: run.peak_cores,
+            cwd: &run.id.cwd,
+            command: &run.id.command,
+            name: run.id.name.as_deref(),
+        }
+    }
+}
+
 /// `pace history`: every recorded run, oldest first, on stdout (decision
-/// 30).
-pub fn print() -> Result<(), String> {
+/// 30), as text or, with `--json`, as [`HistoryJson`] (decision 32).
+pub fn print(format: crate::json::Format) -> Result<(), String> {
     use std::fmt::Write as _;
     use std::time::Duration;
 
@@ -215,6 +275,11 @@ pub fn print() -> Result<(), String> {
         .lock(settings.lock_timeout())
         .and_then(|locked| load(&locked))
         .map_err(|err| err.to_string())?;
+    if format == crate::json::Format::Json {
+        return crate::json::print(&HistoryJson {
+            runs: runs.iter().map(RunJson::new).collect(),
+        });
+    }
     let mut out = String::new();
     if runs.is_empty() {
         out.push_str("no runs recorded\n");
