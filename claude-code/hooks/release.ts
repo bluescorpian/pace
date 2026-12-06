@@ -76,3 +76,49 @@ export function hex(bytes: Uint8Array): string {
 export function isVersion(stdout: string, version: string): boolean {
   return stdout.trim() === `pace ${version}`
 }
+
+/** Whether `other` is a semantic version strictly lower than `version`, by
+ *  semver precedence (build metadata ignored). False when either does not
+ *  parse: a folder the mod cannot order is not its to remove. */
+export function isOlderVersion(other: string, version: string): boolean {
+  const a = parseSemver(other)
+  const b = parseSemver(version)
+  return a !== undefined && b !== undefined && compareSemver(a, b) < 0
+}
+
+type Semver = { core: [number, number, number]; pre: (number | string)[] }
+
+function parseSemver(text: string): Semver | undefined {
+  const match =
+    /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(
+      text,
+    )
+  if (match === null) return undefined
+  const core = [Number(match[1]), Number(match[2]), Number(match[3])] as [number, number, number]
+  if (!core.every(Number.isSafeInteger)) return undefined
+  const pre: (number | string)[] = []
+  for (const id of match[4]?.split('.') ?? []) {
+    if (!/^\d+$/.test(id)) pre.push(id)
+    else if (/^(0|[1-9]\d*)$/.test(id) && Number.isSafeInteger(Number(id))) pre.push(Number(id))
+    else return undefined
+  }
+  return { core, pre }
+}
+
+/** Semver precedence: the core numbers, then a pre-release below none, then
+ *  its identifiers in turn (numbers below words, numbers by value, words by
+ *  ASCII), then the shorter list below the longer. */
+function compareSemver(a: Semver, b: Semver): number {
+  for (let i = 0; i < 3; i++) if (a.core[i] !== b.core[i]) return a.core[i]! - b.core[i]!
+  if (a.pre.length === 0 || b.pre.length === 0) return b.pre.length - a.pre.length
+  for (let i = 0; i < Math.min(a.pre.length, b.pre.length); i++) {
+    const x = a.pre[i]!
+    const y = b.pre[i]!
+    if (x === y) continue
+    if (typeof x === 'number' && typeof y === 'number') return x - y
+    if (typeof x === 'number') return -1
+    if (typeof y === 'number') return 1
+    return x < y ? -1 : 1
+  }
+  return a.pre.length - b.pre.length
+}

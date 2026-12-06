@@ -24,7 +24,7 @@
 
 import type { AgentInfo, EngineInterface, Register, ToolCallResult } from 'claude-code'
 import { DEFAULT_PATTERNS, prefixAt, parsePatterns, rewrite, shellQuote } from './line'
-import { archiveName, binaryName, hex, isVersion, parseChecksum, releaseUrl, type Platform } from './release'
+import { archiveName, binaryName, hex, isOlderVersion, isVersion, parseChecksum, releaseUrl, type Platform } from './release'
 
 /** Calls whose served run has started, by tool_use_id, with the pace binary
  *  they run under: never run again. */
@@ -316,7 +316,7 @@ async function fetchRelease($: EngineInterface, state: Fetching): Promise<Target
       // cannot be replaced: theirs will do.
       if (!(await answers($, target.path, version))) throw err
     }
-    await removeOtherVersions($, target)
+    await removeOlderVersions($, target)
     return target
   } finally {
     for (const path of [archivePath, extracted, work]) await $.fs.remove(path).catch(() => undefined)
@@ -328,23 +328,16 @@ const BODY_LIMIT = 4 * 1024 * 1024
 
 /**
  * A release file's body as bytes, or the reason it could not be had. A HEAD
- * first learns its size, to refuse one over the engine's body limit before
- * reading it, and to tell a body changed on the way from a bad archive: where
- * any plugin hooks `http.fetch` (or `http.*`, `*`), the engine hands the body
- * over as their text, re-encoded, and the module cannot ask whether one does.
+ * first learns its size, when it can, to refuse one over the engine's body
+ * limit before reading it, and to tell a body changed on the way from a bad
+ * archive: where any plugin hooks `http.fetch` (or `http.*`, `*`), the engine
+ * hands the body over as their text, re-encoded, and the module cannot ask
+ * whether one does.
  */
 async function download($: EngineInterface, url: string): Promise<Uint8Array> {
   const overLimit = (size: number) =>
     new FetchError(`${url} is ${size} bytes, over the ${BODY_LIMIT}-byte limit on a plugin's download`, true)
-  let expected: number | undefined
-  try {
-    const head = await $.http.fetch(url, { method: 'HEAD', timeoutMs: 30_000 })
-    if (!head.ok) throw httpFailure(head.status, url)
-    const length = Number(head.headers['content-length'])
-    if (Number.isSafeInteger(length) && length > 0) expected = length
-  } catch (err) {
-    throw err instanceof FetchError ? err : new FetchError(`${url}: ${String(err)}`, false)
-  }
+  const expected = await contentLength($, url)
   if (expected !== undefined && expected > BODY_LIMIT) throw overLimit(expected)
 
   const parts: Uint8Array[] = []
@@ -381,6 +374,20 @@ async function download($: EngineInterface, url: string): Promise<Uint8Array> {
   return bytes
 }
 
+/** The size a HEAD says `url` has, or `undefined` when it says none. Only a
+ *  help: a server or proxy that refuses HEAD (a 405, a timeout) leaves the
+ *  GET to go ahead, its size unchecked and the limit left to the stream. */
+async function contentLength($: EngineInterface, url: string): Promise<number | undefined> {
+  try {
+    const head = await $.http.fetch(url, { method: 'HEAD', timeoutMs: 30_000 })
+    if (!head.ok) return undefined
+    const length = Number(head.headers['content-length'])
+    return Number.isSafeInteger(length) && length > 0 ? length : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /** A non-2xx answer: final for most 4xx (a release not published, or assets
  *  of a private repository, which need a GitHub login); passing for a 5xx and
  *  for those that say "not now": 403 (GitHub's rate limit), 408 and 429. */
@@ -390,13 +397,17 @@ function httpFailure(status: number, url: string): FetchError {
   return new FetchError(`${url} answered ${status}${why}`, !mayPass)
 }
 
-/** Takes out the binaries fetched for other plugin versions, after this one's
- *  is in place; one that will not go (running, on Windows) stays. */
-async function removeOtherVersions($: EngineInterface, target: Target): Promise<void> {
+/** Takes out the binaries fetched for plugin versions older than this one,
+ *  after this one's is in place; one that will not go (running, on Windows)
+ *  stays. Only older: a session still on an older plugin, not yet reloaded
+ *  after an update, would otherwise delete the newer session's binary, which
+ *  would fetch it again and delete the older one's, in turn. A folder whose
+ *  name is not a version is left alone. */
+async function removeOlderVersions($: EngineInterface, target: Target): Promise<void> {
   const bin = [target.data, 'bin'].join(target.sep)
   const entries = await $.fs.list(bin).catch(() => [])
   for (const entry of entries) {
-    if (entry.name === target.version || entry.kind !== 'dir' || entry.isLink) continue
+    if (!isOlderVersion(entry.name, target.version) || entry.kind !== 'dir' || entry.isLink) continue
     const dir = [bin, entry.name].join(target.sep)
     const inside = await $.fs.list(dir).catch(() => [])
     for (const file of inside) await $.fs.remove([dir, file.name].join(target.sep)).catch(() => undefined)
