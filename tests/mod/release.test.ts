@@ -1,4 +1,4 @@
-// Which release binary the mod fetches and how it checks it (decision 32).
+// Which release binary the mod fetches and how it checks it (decision 33).
 // The archive names are the ones .github/workflows/release.yml builds.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
