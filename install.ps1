@@ -39,20 +39,37 @@
         $want = (Get-Content "$zip.sha256").Split(' ')[0]
         $got = (Get-FileHash $zip -Algorithm SHA256).Hash
         if ($got -ne $want) { throw "checksum mismatch for ${archive}: got $got, want $want" }
-        Expand-Archive $zip -DestinationPath $dir -Force
+        Expand-Archive $zip -DestinationPath $tmp
+        # pace.exe alone goes into $dir. A running pace.exe cannot be
+        # replaced but can be renamed, so the old one is moved aside first.
+        New-Item -ItemType Directory -Force $dir | Out-Null
+        $exe = Join-Path $dir 'pace.exe'
+        try {
+            Move-Item -Force (Join-Path $tmp 'pace.exe') $exe
+        } catch {
+            Move-Item -Force $exe "$exe.old"
+            Move-Item (Join-Path $tmp 'pace.exe') $exe
+            Write-Host "pace-install: a running pace holds the old binary; delete $exe.old once it exits"
+        }
     } finally {
         Remove-Item -Recurse -Force $tmp
     }
 
-    $exe = Join-Path $dir 'pace.exe'
     $installed = & $exe --version
     if ($LASTEXITCODE -ne 0) { throw "$exe does not run" }
     if ($version -and $installed -ne "pace $version") { throw "$exe reports '$installed', not pace $version" }
     Write-Host "pace-install: installed $installed at $exe"
 
-    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    if (($userPath -split ';') -notcontains $dir) {
-        [Environment]::SetEnvironmentVariable('Path', (@($userPath, $dir) -ne '' -ne $null) -join ';', 'User')
+    # The user Path is read and written unexpanded, as REG_EXPAND_SZ:
+    # [Environment]::SetEnvironmentVariable would store it expanded, as
+    # REG_SZ, freezing entries such as %USERPROFILE%\bin. Clearing an unset
+    # variable through it then tells running programs (Explorer, so new
+    # terminals) that the environment changed.
+    $key = Get-Item 'HKCU:\Environment'
+    $entries = @($key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') -split ';' -ne '')
+    if ($entries -notcontains $dir) {
+        Set-ItemProperty $key.PSPath Path (($entries + $dir) -join ';') -Type ExpandString
+        [Environment]::SetEnvironmentVariable('PACE_INSTALL_UNUSED', $null, 'User')
         Write-Host "pace-install: added $dir to your user Path; open a new terminal to use it"
     }
     Write-Host "pace-install: next: run 'pace setup' to wire your coding agents to it"

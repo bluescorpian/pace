@@ -131,7 +131,9 @@ irm https://raw.githubusercontent.com/bluescorpian/pace/main/install.ps1 | iex
 ```
 
 Each picks this machine's archive from the latest release, checks it
-against its `.sha256`, and installs `pace` to `~/.local/bin` (Windows:
+against its `.sha256` (an integrity check against a damaged download: the
+checksum comes from the same place as the archive, so it proves nothing
+about who published it), and installs `pace` to `~/.local/bin` (Windows:
 `%LOCALAPPDATA%\Programs\pace`, added to the user `Path`). It needs no
 root and edits no shell startup file: it warns if the directory is not on
 `PATH`. `PACE_VERSION=0.1.0` installs that release instead and
@@ -172,7 +174,14 @@ $archive = "pace-x86_64-pc-windows-msvc.zip"
 if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne (Get-Content "$archive.sha256").Split(' ')[0]) { throw "checksum mismatch" }
 $dir = "$env:LOCALAPPDATA\Programs\pace"
 Expand-Archive $archive -DestinationPath $dir -Force
-[Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ";$dir", 'User')
+# Add $dir to the user Path, kept unexpanded (REG_EXPAND_SZ), once;
+# clearing an unset variable tells Explorer the environment changed.
+$key = Get-Item HKCU:\Environment
+$path = @($key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') -split ';' -ne '')
+if ($path -notcontains $dir) {
+  Set-ItemProperty $key.PSPath Path (($path + $dir) -join ';') -Type ExpandString
+  [Environment]::SetEnvironmentVariable('PACE_INSTALL_UNUSED', $null, 'User')
+}
 ```
 
 Then open a new terminal.

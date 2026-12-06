@@ -84,6 +84,8 @@ main() {
         base="$repo/releases/latest/download"
     fi
     dir=${PACE_INSTALL_DIR:-$HOME/.local/bin}
+    # Without trailing slashes, as PATH entries are matched below.
+    while [ "$dir" != / ] && [ "${dir%/}" != "$dir" ]; do dir=${dir%/}; done
 
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT

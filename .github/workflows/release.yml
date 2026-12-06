@@ -156,7 +156,12 @@ jobs:
           }
           $dir = "$env:LOCALAPPDATA\Programs\pace"
           Expand-Archive $archive -DestinationPath $dir -Force
-          [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ";$dir", 'User')
+          $key = Get-Item HKCU:\Environment
+          $path = @($key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') -split ';' -ne '')
+          if ($path -notcontains $dir) {
+            Set-ItemProperty $key.PSPath Path (($path + $dir) -join ';') -Type ExpandString
+            [Environment]::SetEnvironmentVariable('PACE_INSTALL_UNUSED', $null, 'User')
+          }
           # A user's new terminal reads the user Path; later steps read this.
           Add-Content $env:GITHUB_PATH $dir
 
