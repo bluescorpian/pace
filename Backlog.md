@@ -95,7 +95,10 @@ make adoption easier:
   `dseditgroup` on a Mac).
 - Windows lowered priority: CI runners already run below normal, so the
   probe cannot tell set from inherited priority.
-- `nix build` tried on x86_64-linux only.
+- `nix build` tried on x86_64-linux only, and CI does not run it: the
+  package's source filter once missed files `pace setup` compiles in, and
+  only a dotfiles rebuild noticed. A Linux CI job running `nix build`
+  would catch it.
 
 ## Laptop trial
 

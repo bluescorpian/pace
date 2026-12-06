@@ -56,6 +56,9 @@
                 ./Cargo.toml
                 ./Cargo.lock
                 ./src
+                # `pace setup` compiles these in (src/setup.rs include_str!).
+                ./claude-code/hooks/line.ts
+                ./amp/index.ts
                 # `cargo test` builds the examples as well as the tests.
                 ./examples
                 ./tests
