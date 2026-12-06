@@ -3,7 +3,8 @@
 //!
 //! Claude Code gets the plugin, which wraps the commands itself, so it gets
 //! no rule. Amp gets pace's plugin (decision 33) and the rule as well, since
-//! the plugin stands down beside another plugin that handles tool calls.
+//! the plugin is off until the user turns it on, and stands down beside
+//! another plugin that handles tool calls.
 //! The other harnesses get the rule in `setup/rule.md`, the one copy
 //! of it, in their global instructions file: as a marker-fenced block in a
 //! file the user may also write in ([`block`]), or as a file of pace's own
@@ -39,7 +40,8 @@ what was done, skipped and why, or not found.
                  instructions file (for Gemini CLI, GEMINI.md: a name set
                  by its context.fileName setting is not followed)
   Amp plugin     writes pace's plugin to plugins/pace/ in Amp's config
-                 directory, replacing an older version's
+                 directory, replacing an older version's; it is off until
+                 pace.enabled is set to true in Amp's settings
   Kiro, Roo Code writes the rule to pace.md in the harness's rules directory
   Cursor         says how to paste the rule into its settings
 
@@ -402,7 +404,7 @@ fn targets(home: Option<&Path>) -> Vec<Result<Target, &'static str>> {
             .unwrap_or_else(|| home.join(".config"))
             .join("opencode")
     });
-    let amp = home.join(".config").join("amp");
+    let amp = amp_config(home);
     let junie = home.join(".junie");
     let kiro = home.join(".kiro");
     let roo = home.join(".roo");
@@ -616,24 +618,39 @@ const AMP_PLUGIN: [(&str, &str); 2] = [
 /// setup never replaces or deletes a plugin of the user's named `pace`.
 const AMP_MARK: &str = "// pace's Amp adapter";
 
+/// Amp's config directory, `~/.config/amp` on every OS, where it keeps its
+/// settings and reads the user's `AGENTS.md`
+/// (https://ampcode.com/docs/cli/settings,
+/// https://ampcode.com/docs/customize/agents-md): neither page follows
+/// `XDG_CONFIG_HOME`, unlike plugins ([`amp_plugin`]). Amp counts as present
+/// when it exists, for the rule and the plugin alike, so the two never
+/// disagree on whether Amp is here.
+fn amp_config(home: &Path) -> PathBuf {
+    home.join(".config").join("amp")
+}
+
+/// Ends the Amp plugin's report line: it is off until the user turns it on.
+const AMP_OFF: &str = "; it stays off until you set \"pace.enabled\": true in Amp's \
+     settings, which you should do only once no personal or workspace plugin of \
+     yours judges shell commands";
+
 /// Installs, updates or (with `remove`) deletes pace's Amp plugin in the
 /// system plugin location, which is `$XDG_CONFIG_HOME/amp/plugins`, else
 /// `~/.config/amp/plugins` on every OS
 /// (https://ampcode.com/docs/customize/plugins, "Plugin Locations and
-/// Precedence"). Amp counts as present when the directory above `plugins`
-/// exists.
+/// Precedence"), when Amp is present ([`amp_config`]). The plugin acts only
+/// once the user sets `pace.enabled` (decision 33), so the report says so.
 fn amp_plugin(home: Option<&Path>, remove: bool, dry_run: bool) -> Outcome {
-    let config = match env_dir("XDG_CONFIG_HOME") {
-        Some(xdg) => xdg,
-        None => match home {
-            Some(home) => home.join(".config"),
-            None => return Outcome::Failed("cannot find your home directory".into()),
-        },
+    let Some(home) = home else {
+        return Outcome::Failed("cannot find your home directory".into());
+    };
+    let amp = amp_config(home);
+    if !amp.is_dir() {
+        return Outcome::Absent(format!("not found (no {})", amp.display()));
     }
-    .join("amp");
-    if !config.is_dir() {
-        return Outcome::Absent(format!("not found (no {})", config.display()));
-    }
+    let config = env_dir("XDG_CONFIG_HOME")
+        .unwrap_or_else(|| home.join(".config"))
+        .join("amp");
     let dir = config.join("plugins").join(PLUGIN);
     let shown = dir.display();
     if let Some(foreign) = amp_foreign(&dir) {
@@ -670,7 +687,9 @@ fn amp_plugin(home: Option<&Path>, remove: bool, dry_run: bool) -> Outcome {
         .map(|(file, _)| file)
         .collect();
     if stale.is_empty() {
-        return Outcome::Unchanged(format!("{shown} already has this version's plugin"));
+        return Outcome::Unchanged(format!(
+            "{shown} already has this version's plugin{AMP_OFF}"
+        ));
     }
     if let Some((file, _)) = stale.iter().find(|(file, _)| read_only(file)) {
         return Outcome::Skipped(format!(
@@ -681,12 +700,12 @@ fn amp_plugin(home: Option<&Path>, remove: bool, dry_run: bool) -> Outcome {
     }
     let done = if present { "updated" } else { "installed" };
     if dry_run {
-        return Outcome::Done(format!("would have {done} the plugin in {shown}"));
+        return Outcome::Done(format!("would have {done} the plugin in {shown}{AMP_OFF}"));
     }
     let written = fs::create_dir_all(&dir)
         .and_then(|()| stale.iter().try_for_each(|(file, text)| write(file, text)));
     match written {
-        Ok(()) => Outcome::Done(format!("{done} the plugin in {shown}")),
+        Ok(()) => Outcome::Done(format!("{done} the plugin in {shown}{AMP_OFF}")),
         Err(err) => Outcome::Failed(format!("cannot write the plugin in {shown}: {err}")),
     }
 }
@@ -718,11 +737,20 @@ fn amp_foreign(dir: &Path) -> Option<String> {
     }
 }
 
-/// Deletes pace's Amp plugin: its files, then its directory.
+/// Deletes pace's Amp plugin: its files, then its directory. A directory
+/// that is a link is left alone, as a read-only file is: something else,
+/// a dotfiles repository say, manages it, and deleting through the link
+/// would empty the directory it points to.
 fn amp_unplug(dir: &Path, files: &[(PathBuf, &str)], present: bool, dry_run: bool) -> Outcome {
     let shown = dir.display();
     if !present && !dir.exists() {
         return Outcome::Unchanged("no plugin to remove".into());
+    }
+    if fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Outcome::Skipped(format!(
+            "{shown} is a link, so something else manages it (a dotfiles \
+             repository, say); remove the plugin where it is managed"
+        ));
     }
     if let Some((file, _)) = files.iter().find(|(file, _)| read_only(file)) {
         return Outcome::Skipped(format!(

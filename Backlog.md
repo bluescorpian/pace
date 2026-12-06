@@ -42,7 +42,9 @@ Written from Amp's docs and run only under Node against a stand-in API
 plugin in the system location loads and imports `./line.ts`; the shell
 tool's name and the input field holding the command; that `modify` runs
 the rewritten line in the call's own directory, for a `Task` subagent
-too; Bun's `node:` modules and `import.meta.url` as used; and what
+too; Bun's `node:` modules and `import.meta.url` as used; that
+`pace.enabled` in `settings.json` reaches `amp.configuration` under that
+key, and that a `tool.call` handler's `unsubscribe` takes effect; and what
 `amp plugins list` shows, which might let the plugin see hosted plugins.
 
 ## Release v0.1.0
