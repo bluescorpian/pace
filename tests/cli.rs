@@ -1674,33 +1674,76 @@ fn setup_does_not_take_quoted_or_look_alike_markers_for_its_block() {
     assert_eq!(read(&file), mine);
 }
 
-// A read-only file (a home-manager link into the Nix store, say) is left as
-// it is, and the line says why; whether that fails the run is not settled
-// here.
+/// Whether `out` exited 0 with a `harness: skipped:` line that names the
+/// file as read-only and points at `pace setup --print`.
+#[cfg(unix)]
+fn skipped_read_only(out: &Output, harness: &str) -> bool {
+    out.status.success()
+        && text(&out.stdout).lines().any(|l| {
+            l.starts_with(&format!("{harness}: skipped:"))
+                && l.contains("read-only")
+                && l.contains("pace setup --print")
+        })
+}
+
+// A read-only file (a home-manager link into the Nix store, say) is the
+// user's to change where it is managed: setup and --remove leave it alone,
+// say so, and do not fail the run.
 #[cfg(unix)]
 #[test]
-fn setup_leaves_a_read_only_file_and_no_temp_file_and_says_so() {
+fn setup_skips_a_read_only_file_and_leaves_it_whole() {
     use std::os::unix::fs::PermissionsExt;
+    let read_only = |file: &Path| {
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o444)).unwrap()
+    };
     let (root, mut cmd) = setup_home("setup-readonly", 0);
     let junie = root.join("home/.junie");
     std::fs::create_dir_all(&junie).unwrap();
     let file = junie.join("AGENTS.md");
     std::fs::write(&file, "mine\n").unwrap();
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+    read_only(&file);
     let out = run(&mut cmd);
-    let stdout = text(&out.stdout);
-    assert!(
-        stdout
-            .lines()
-            .any(|l| l.starts_with("Junie: ") && l.contains("read-only")),
-        "{stdout}"
-    );
+    assert!(skipped_read_only(&out, "Junie"), "{}", text(&out.stdout));
     assert_eq!(read(&file), "mine\n");
     let names: Vec<_> = std::fs::read_dir(&junie)
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
     assert_eq!(names, ["AGENTS.md"]);
+
+    // --remove on a read-only file holding the block.
+    let (root, mut cmd) = setup_home("setup-readonly-remove", 0);
+    let junie = root.join("home/.junie");
+    std::fs::create_dir_all(&junie).unwrap();
+    assert!(run(&mut cmd).status.success());
+    let file = junie.join("AGENTS.md");
+    let wired = read(&file);
+    read_only(&file);
+    let out = run(cmd.arg("--remove"));
+    assert!(out.status.success(), "{}", text(&out.stdout));
+    assert!(
+        text(&out.stdout)
+            .lines()
+            .any(|l| l.starts_with("Junie: skipped:") && l.contains("read-only")),
+        "{}",
+        text(&out.stdout)
+    );
+    assert_eq!(read(&file), wired);
+
+    // A read-only Codex override: AGENTS.md keeps the block, so Codex is not
+    // left with no rule at all.
+    let (root, mut cmd) = setup_home("setup-readonly-codex", 0);
+    let codex = root.join("codex");
+    std::fs::create_dir_all(&codex).unwrap();
+    assert!(run(&mut cmd).status.success());
+    let agents = read(&codex.join("AGENTS.md"));
+    let over = codex.join("AGENTS.override.md");
+    std::fs::write(&over, "over\n").unwrap();
+    read_only(&over);
+    let out = run(&mut cmd);
+    assert!(skipped_read_only(&out, "Codex"), "{}", text(&out.stdout));
+    assert_eq!(read(&codex.join("AGENTS.md")), agents);
+    assert_eq!(read(&over), "over\n");
 }
 
 #[cfg(unix)]
