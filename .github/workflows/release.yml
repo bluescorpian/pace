@@ -72,15 +72,15 @@ jobs:
           bin="target/$TARGET/release/pace"
           if [ "$RUNNER_OS" = Windows ]; then
             archive="pace-$TARGET.zip"
-            cp "$bin.exe" README.md LICENSE-MIT LICENSE-APACHE dist/
+            cp "$bin.exe" README.md LICENSE dist/
             (cd dist && pwsh -NoProfile -Command \
-              "Compress-Archive -Path pace.exe,README.md,LICENSE-MIT,LICENSE-APACHE -DestinationPath $archive" &&
-              rm pace.exe README.md LICENSE-MIT LICENSE-APACHE)
+              "Compress-Archive -Path pace.exe,README.md,LICENSE -DestinationPath $archive" &&
+              rm pace.exe README.md LICENSE)
           else
             archive="pace-$TARGET.tar.gz"
-            cp "$bin" README.md LICENSE-MIT LICENSE-APACHE dist/
-            (cd dist && tar czf "$archive" pace README.md LICENSE-MIT LICENSE-APACHE &&
-              rm pace README.md LICENSE-MIT LICENSE-APACHE)
+            cp "$bin" README.md LICENSE dist/
+            (cd dist && tar czf "$archive" pace README.md LICENSE &&
+              rm pace README.md LICENSE)
           fi
           cd dist
           if command -v sha256sum >/dev/null; then

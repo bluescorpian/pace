@@ -69,10 +69,7 @@
             ];
             meta = {
               inherit (cargoToml.package) description;
-              license = with pkgs.lib.licenses; [
-                mit
-                asl20
-              ];
+              license = pkgs.lib.licenses.mit;
               mainProgram = "pace";
             };
           };

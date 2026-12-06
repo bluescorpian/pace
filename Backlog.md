@@ -37,11 +37,10 @@ mod installed (`claude-code/README.md`):
 
 ## Release v0.1.0
 
-1. Confirm or change the licence (now MIT OR Apache-2.0).
-2. `git tag v0.1.0 && git push origin v0.1.0`; the release workflow checks
+1. `git tag v0.1.0 && git push origin v0.1.0`; the release workflow checks
    the tag against `Cargo.toml` and `plugin.json` and makes a draft.
-3. Publish the draft.
-4. Decide repo visibility: while private, every install route needs
+2. Publish the draft.
+3. Decide repo visibility: while private, every install route needs
    GitHub credentials.
 
 Optional: macOS signing and notarisation.

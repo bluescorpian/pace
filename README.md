@@ -181,5 +181,4 @@ and makes the repo shims and the Claude Code mod leave commands alone.
 
 ## Licence
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at
-your option.
+[MIT](LICENSE).
