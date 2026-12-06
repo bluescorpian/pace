@@ -1,8 +1,8 @@
 #!/bin/sh
 # The done gate: formatting, lints (warnings denied) for this host and,
 # without linking, for the other CI operating systems, then the tests and
-# the lints of the CI workflow and the shell scripts, and the mod's line
-# tests. Run it in the dev shell:
+# the lints of the CI workflow and the shell scripts, and the mod's pure
+# modules' tests. Run it in the dev shell:
 # nix develop -c scripts/gate
 set -eu
 cd "$(dirname "$0")/.."
@@ -17,5 +17,5 @@ done
 cargo test --locked
 actionlint
 shellcheck src/shim/pace.sh install.sh
-# The mod's line parser (pure TypeScript; Node strips the types).
-node --test tests/mod/line.test.ts
+# The mod's pure modules (TypeScript; Node strips the types).
+node --test tests/mod/*.test.ts

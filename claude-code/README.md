@@ -39,12 +39,28 @@ command's notice; that is the mod, not something to undo.
 If pace cannot be found, or anything in the mod fails before the command
 starts, the command runs as typed, unqueued.
 
+## Finding pace
+
+The mod uses the `binary` option if it is set, else the first `pace` on
+`PATH` whose `pace --version` prints `pace ...`. With neither, it fetches
+the release binary of its own version for this OS and CPU from this
+repository's releases, checks it against the release's `.sha256` and its
+`--version`, and keeps it in the plugin's data folder, which survives
+plugin updates; a line in the transcript says where. The fetch starts with
+the session and takes a few seconds; until it ends, heavy commands run as
+typed. If it fails (offline, no release for the version or platform, a
+private repository) the transcript says why once, commands keep running
+as typed, and a network failure is tried once more at the next heavy
+command. A `binary` option that is not pace is never replaced by a fetch.
+Decision 32 in `docs/design/` has the reasons.
+
+The fetched binary is not on your shell's `PATH`: for `pace status` and
+the other subcommands in a terminal, use the path the transcript gave, or
+install pace as in step 2 below.
+
 ## Install
 
-1. Install the `pace` binary and put it on `PATH` (or set the `binary`
-   option below): see [Install](../README.md#install). The mod checks that
-   `pace --version` prints `pace ...` and does nothing if it does not.
-2. Install the mod from this repository, which is its marketplace. At the
+1. Install the mod from this repository, which is its marketplace. At the
    prompt of a terminal session:
 
    ```
@@ -60,7 +76,13 @@ starts, the command runs as typed, unqueued.
    While the repository is private, this works only for GitHub accounts
    that can read it, on a machine that already has a git credential for
    github.com (an SSH key, or `gh auth login` then `gh auth setup-git`);
-   the install never asks for one.
+   the install never asks for one. The binary fetch needs no credential
+   but does need public release assets, so while the repository is
+   private it fails with a 404 and step 2 is needed.
+2. Optional: install the `pace` binary yourself and put it on `PATH` (or
+   set the `binary` option below), see [Install](../README.md#install).
+   The mod then uses it and fetches nothing, and `pace status` works in
+   your own terminal.
 
 To run the mod from a checkout instead, while changing it:
 `claude --plugin-dir /path/to/pace/claude-code` for one session, or
@@ -99,7 +121,8 @@ Set in `/config`, or under `pluginConfigs.pace.options` in settings:
   run. These are word prefixes, not the character globs
   of pace's own `priority` patterns in `config.toml` (`src/priority.rs`),
   where `pnpm test*` also matches `pnpm test:e2e`.
-- `binary`: pace's absolute path. Empty: the first `pace` on `PATH`.
+- `binary`: pace's absolute path. Empty: the first `pace` on `PATH`, else
+  the binary the mod fetches (Finding pace, above).
 
 ## Limitations
 
@@ -119,5 +142,5 @@ Not yet checked in a live interactive session:
 ## Turning it off
 
 `PACE=0` in Claude Code's environment (exported before starting it, or in
-the `env` block of your settings) makes the mod rewrite nothing, and makes
-pace itself, and the repo shims, run commands directly.
+the `env` block of your settings) makes the mod rewrite and fetch nothing,
+and makes pace itself, and the repo shims, run commands directly.
