@@ -44,7 +44,8 @@ without changing anything; `pace setup --remove` undoes it.
 | Harness | What `pace setup` does | How commands reach pace |
 | ------- | ---------------------- | ----------------------- |
 | Claude Code | Installs the [plugin](claude-code/README.md) | The plugin rewrites approved heavy Bash calls |
-| Codex, Gemini CLI, Copilot CLI, Amp, Junie | Keeps the rule in a marked block in the global instructions file | The agent follows the rule |
+| Amp | Writes pace's [plugin](#amp-plugin) to Amp's plugins directory, and keeps the rule in a marked block in `~/.config/amp/AGENTS.md` | The plugin rewrites heavy shell commands; where it stands down, the agent follows the rule |
+| Codex, Gemini CLI, Copilot CLI, Junie | Keeps the rule in a marked block in the global instructions file | The agent follows the rule |
 | OpenCode | The same, but only if its global `AGENTS.md` exists: creating it would stop OpenCode loading `~/.claude/CLAUDE.md` | The agent follows the rule |
 | Kiro, Roo Code | Writes the rule to `pace.md` in the global rules directory | The agent follows the rule |
 | Cursor | Says to paste the rule into Cursor's settings | The agent follows the rule |
@@ -258,6 +259,28 @@ allowed them as typed. Install it from this repository:
 [claude-code/README.md](claude-code/README.md) covers what it wraps, its
 options, the sandbox setup, and its limitations: Esc may not stop a
 wrapped command, and live output may not show until the command ends.
+
+## Amp plugin
+
+`pace setup` writes pace's Amp plugin to `pace/` in Amp's system plugins
+directory (`$XDG_CONFIG_HOME/amp/plugins`, else `~/.config/amp/plugins`)
+when Amp's config directory exists, and replaces it with each upgrade's
+version; `pace setup --remove` deletes it. Run Reload Configuration in a
+running thread to load it. It rewrites the same lines as the Claude Code
+plugin, by the same rules, before Amp runs them; Amp asks no approval, so
+there is none for it to sit after. Settings, in Amp's settings:
+`pace.patterns` and `pace.binary`, as the Claude Code plugin's `patterns`
+and `binary` options. `PACE=0` turns it off.
+
+It stands down, registering nothing, while any other plugin in the system
+or project plugin directory mentions `tool.call`, since Amp does not
+define the order in which plugins see a tool call, and a permission plugin
+must judge the command as the agent typed it. Personal and workspace
+plugins, kept in Amp's hosted repositories, are out of its sight: if one
+of yours judges shell commands, run `pace setup --remove` or set
+`PACE=0` for Amp. It does nothing on Windows, where Amp's shell is not
+documented. The plugin and its reasons: [amp/index.ts](amp/index.ts),
+decision 33 in [the design](docs/design/README.md).
 
 ## Settings and state
 

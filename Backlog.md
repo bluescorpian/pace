@@ -35,6 +35,16 @@ mod installed (`claude-code/README.md`):
 - A wrapped command passing the Bash tool timeout: does it move to the
   background, and do Ctrl+B and the task row attach to the visible call?
 
+## Live check of the Amp plugin
+
+Written from Amp's docs and run only under Node against a stand-in API
+(`amp/index.ts`, decision 33). Unchecked, needing Amp: that a directory
+plugin in the system location loads and imports `./line.ts`; the shell
+tool's name and the input field holding the command; that `modify` runs
+the rewritten line in the call's own directory, for a `Task` subagent
+too; Bun's `node:` modules and `import.meta.url` as used; and what
+`amp plugins list` shows, which might let the plugin see hosted plugins.
+
 ## Release v0.1.0
 
 1. `git tag v0.1.0 && git push origin v0.1.0`; the release workflow checks
@@ -62,9 +72,14 @@ that setup one step and enforced. All but `--json` need the repo public.
 - **One-step Claude Code install**: the plugin fetches the release binary
   into `${CLAUDE_PLUGIN_DATA}` on first use (or ships it in `bin/`), so
   installing the plugin is the whole setup.
-- **Rewriting hooks beyond Claude Code**: Codex, Gemini CLI, Copilot CLI
-  and Amp document shell-call rewriting; one adapter each around
-  `hooks/line.ts`'s rules. OpenCode's is reported broken, Cursor's unread.
+- **Copilot CLI: live-test whether `modifiedArgs` is judged before or
+  after approval** (`docs/design/research/distribution.md` 8). After
+  approval, it can take an adapter like Amp's (decision 33); before, it
+  keeps the rule only.
+- **Codex/Gemini: harness-scoped PATH shims, untested idea** (research
+  8): a directory of shims on the harness's own PATH (Codex's
+  `shell_environment_policy`) that run matching argv under pace, leaving
+  approval on the typed command.
 - **A Homebrew tap**, beside `install.sh` and the cargo-binstall metadata.
 - **`--json` for `status`, `why` and `history`**, so an agent reads the
   queue without parsing text.
