@@ -29,7 +29,7 @@ jobs:
 
       # ubuntu-latest has shellcheck preinstalled.
       - if: runner.os == 'Linux'
-        run: shellcheck src/shim/pace.sh
+        run: shellcheck src/shim/pace.sh install.sh
 
       # The mod's line parser: pure TypeScript, OS-independent, so Linux only.
       # Node 22.18+ runs .ts files by stripping their types.

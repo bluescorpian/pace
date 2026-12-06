@@ -98,7 +98,8 @@ jobs:
 
   # The smoke test on a fresh runner per target, against pace installed
   # from the archive by the README's Install steps (the download aside: the
-  # archive comes from this run's artifacts). Nothing here builds pace.
+  # archive comes from this run's artifacts), and the one-line installers
+  # run against the same archives. Nothing here builds pace.
   install:
     name: install ${{ matrix.target }}
     needs: build
@@ -117,7 +118,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          sparse-checkout: scripts/release-smoke.py
+          sparse-checkout: |
+            scripts/release-smoke.py
+            install.sh
+            install.ps1
           sparse-checkout-cone-mode: false
 
       - uses: actions/download-artifact@v8
@@ -155,6 +159,30 @@ jobs:
           [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path', 'User') + ";$dir", 'User')
           # A user's new terminal reads the user Path; later steps read this.
           Add-Content $env:GITHUB_PATH $dir
+
+      # README.md, Install: the one-line installers, fetching this run's
+      # archives rather than the release, which stays a draft until this job
+      # passes. On a tag they must install that version; each must install
+      # the binary the manual steps did, into a directory of its own.
+      - if: runner.os != 'Windows'
+        shell: bash
+        env:
+          PACE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          PACE_BASE_URL="file://$PWD/download" PACE_INSTALL_DIR="$RUNNER_TEMP/install-sh" sh install.sh
+          cmp "$RUNNER_TEMP/install-sh/pace" ~/.local/bin/pace
+
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PACE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          $env:PACE_BASE_URL = ([Uri](Resolve-Path download).Path).AbsoluteUri
+          $env:PACE_INSTALL_DIR = "$env:RUNNER_TEMP\install-ps1"
+          ./install.ps1
+          if ((Get-FileHash "$env:PACE_INSTALL_DIR\pace.exe").Hash -ne (Get-FileHash "$env:LOCALAPPDATA\Programs\pace\pace.exe").Hash) {
+            throw "install.ps1 installed a different pace.exe"
+          }
 
       - uses: actions/setup-python@v7
         with:

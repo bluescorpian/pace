@@ -62,14 +62,10 @@ that setup one step and enforced. All but `--json` need the repo public.
 - **One-step Claude Code install**: the plugin fetches the release binary
   into `${CLAUDE_PLUGIN_DATA}` on first use (or ships it in `bin/`), so
   installing the plugin is the whole setup.
-- **An Agent Skill** (`SKILL.md`) for `npx skills add bluescorpian/pace`,
-  as a stub that calls the binary for its text (`pace setup --print`), so
-  it cannot drift.
 - **Rewriting hooks beyond Claude Code**: Codex, Gemini CLI, Copilot CLI
   and Amp document shell-call rewriting; one adapter each around
   `hooks/line.ts`'s rules. OpenCode's is reported broken, Cursor's unread.
-- **Unattended binary installs**: `install.sh`, cargo-binstall metadata,
-  then a Homebrew tap.
+- **A Homebrew tap**, beside `install.sh` and the cargo-binstall metadata.
 - **`--json` for `status`, `why` and `history`**, so an agent reads the
   queue without parsing text.
 - **Differentiation**: diff pace's features against the dozen neighbours
