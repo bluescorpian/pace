@@ -118,25 +118,11 @@ Set in `/config`, or under `pluginConfigs.pace.options` in settings:
 - `binary`: pace's absolute path. Empty: the first `pace` on `PATH`, else
   the binary the mod fetches (Finding pace, above).
 
-## Behaviour in a live session
+## Output
 
-Checked in an interactive Claude Code 2.1.334 session on Linux, with the
-plugin installed and a wrapped `npm test` approved by an allow rule:
-
-- **Esc** stops a wrapped command as it stops any other: pace and the
-  command get SIGTERM, the run is recorded as ended by signal 15, and the
-  queue is left empty.
-- **Output** shows only when a wrapped command ends; an unwrapped call
-  shows its live line count. Other Bash calls are unaffected by the mod.
-  The exit status reaches the agent as for any call (`Exit code 3`, the
-  call marked failed).
-- **Backgrounding** works: Ctrl+B twice, or passing the Bash tool's
-  timeout, moves a wrapped command to a background task that keeps
-  running, whose output file fills live, and that TaskStop ends (SIGTERM
-  again).
-- **Queueing**: a wrapped command that waits shows nothing until it
-  starts and ends; the agent then reads pace's queued line, with its
-  reason, and does not run the command again.
+A wrapped command's output shows when it ends, not live as an unwrapped
+call's does. Once backgrounded (Ctrl+B, or past the Bash tool's timeout),
+its output file fills live as usual.
 
 ## Turning it off
 
