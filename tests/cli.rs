@@ -1640,16 +1640,91 @@ fn setup_print_and_dry_run_change_nothing_and_bad_flags_exit_2() {
 
 #[cfg(unix)]
 #[test]
-fn setup_reports_a_failed_plugin_install_and_wires_the_rest() {
+fn setup_exits_1_on_a_failed_plugin_install_and_still_wires_the_rest() {
     let (root, mut cmd) = setup_home("setup-claude-fails", 1);
     let junie = root.join("home/.junie");
     std::fs::create_dir_all(&junie).unwrap();
     let out = run(&mut cmd);
-    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
     let stdout = text(&out.stdout);
     assert!(
         stdout.lines().any(|l| l.starts_with("Claude Code: failed")),
         "{stdout}"
     );
     assert!(read(&junie.join("AGENTS.md")).contains(RULE.trim_end()));
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_does_not_take_quoted_or_look_alike_markers_for_its_block() {
+    let (root, mut cmd) = setup_home("setup-quoted", 0);
+    let junie = root.join("home/.junie");
+    std::fs::create_dir_all(&junie).unwrap();
+    let mine = "# Notes\n\n```\n<!-- pace:begin -->\nquoted\n<!-- pace:end -->\n```\n\
+                <!-- pace:beginning of my own -->\nmine\n<!-- pace:end -->\n";
+    let file = junie.join("AGENTS.md");
+    std::fs::write(&file, mine).unwrap();
+    let out = run(&mut cmd);
+    assert!(out.status.success(), "{}", text(&out.stdout));
+    let wired = read(&file);
+    assert!(wired.starts_with(mine), "{wired}");
+    assert!(wired.contains(RULE.trim_end()));
+    let out = run(cmd.arg("--remove"));
+    assert!(out.status.success());
+    assert_eq!(read(&file), mine);
+}
+
+// A read-only file (a home-manager link into the Nix store, say) is left as
+// it is, and the line says why; whether that fails the run is not settled
+// here.
+#[cfg(unix)]
+#[test]
+fn setup_leaves_a_read_only_file_and_no_temp_file_and_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, mut cmd) = setup_home("setup-readonly", 0);
+    let junie = root.join("home/.junie");
+    std::fs::create_dir_all(&junie).unwrap();
+    let file = junie.join("AGENTS.md");
+    std::fs::write(&file, "mine\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let out = run(&mut cmd);
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l.starts_with("Junie: ") && l.contains("read-only")),
+        "{stdout}"
+    );
+    assert_eq!(read(&file), "mine\n");
+    let names: Vec<_> = std::fs::read_dir(&junie)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["AGENTS.md"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_into_codex_override_takes_a_stale_block_out_of_agents_md() {
+    let (root, mut cmd) = setup_home("setup-codex-stale", 0);
+    let codex = root.join("codex");
+    std::fs::create_dir_all(&codex).unwrap();
+    // A first run, before any override, writes AGENTS.md.
+    assert!(run(&mut cmd).status.success());
+    let agents = codex.join("AGENTS.md");
+    assert!(read(&agents).contains(RULE.trim_end()));
+    std::fs::write(&agents, format!("mine\n\n{}", read(&agents))).unwrap();
+    std::fs::write(codex.join("AGENTS.override.md"), "over\n").unwrap();
+    assert!(run(&mut cmd).status.success());
+    assert_eq!(read(&agents), "mine\n");
+    assert!(read(&codex.join("AGENTS.override.md")).contains(RULE.trim_end()));
+
+    // Where the block was all AGENTS.md held, the file goes.
+    let (root, mut cmd) = setup_home("setup-codex-stale-only", 0);
+    let codex = root.join("codex");
+    std::fs::create_dir_all(&codex).unwrap();
+    assert!(run(&mut cmd).status.success());
+    std::fs::write(codex.join("AGENTS.override.md"), "over\n").unwrap();
+    assert!(run(&mut cmd).status.success());
+    assert!(!codex.join("AGENTS.md").exists());
 }
