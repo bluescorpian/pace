@@ -7,7 +7,7 @@
   },
   "license": "MIT",
   "network": {
-    "hosts": ["github.com"]
+    "hosts": ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"]
   },
   "userConfig": {
     "patterns": {

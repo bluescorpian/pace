@@ -26,8 +26,9 @@ import type { AgentInfo, EngineInterface, Register, ToolCallResult } from 'claud
 import { DEFAULT_PATTERNS, prefixAt, parsePatterns, rewrite, shellQuote } from './line'
 import { archiveName, binaryName, hex, isVersion, parseChecksum, releaseUrl, type Platform } from './release'
 
-/** Calls whose served run has started, by tool_use_id: never run again. */
-const serving = new Set<string>()
+/** Calls whose served run has started, by tool_use_id, with the pace binary
+ *  they run under: never run again. */
+const serving = new Map<string, string>()
 
 export const register: Register = (on, options) => {
   const patterns =
@@ -68,7 +69,8 @@ export const register: Register = (on, options) => {
       }
       return next(e)
     }
-    let command = rewrite(e.command, patterns, found)!
+    const binary = found
+    let command = rewrite(e.command, patterns, binary)!
     if (e.agentId !== undefined) {
       const agent = (await $.agent.list()).find((a: AgentInfo) => a.id === e.agentId)
       if (agent === undefined) return next(e)
@@ -77,31 +79,34 @@ export const register: Register = (on, options) => {
     const { tool: _tool, tool_use_id: id, agentId: _agent, requestMeta: _meta, ...args } = e
     // An interrupted turn: let the engine handle the call as typed.
     if (next.signal.aborted) return next(e)
-    serving.add(id)
+    serving.set(id, binary)
     try {
       return answer(await $.tool.call({ tool: 'Bash', ...args, command }))
     } catch (err) {
       // `$.tool.call` rejects when the call is aborted, which may be after
       // the command started, and the rejection does not say which: so this is
       // never treated as "nothing ran".
-      return { deny: mayStillRun(String(err)) }
+      return { deny: mayStillRun(binary, String(err)) }
     } finally {
       serving.delete(id)
     }
-  }).catch(($, e, next) =>
+  }).catch(($, e, next) => {
     // Before the served run starts, a failure runs the call as typed; after,
     // it is reported, since the command may already have run.
-    serving.has(e.tool_use_id) ? { deny: mayStillRun(next.error.message ?? next.error.kind) } : next(e),
-  )
+    const binary = serving.get(e.tool_use_id)
+    return binary !== undefined ? { deny: mayStillRun(binary, next.error.message ?? next.error.kind) } : next(e)
+  })
 }
 
 /** The error for a served call that ended without a result: the command may
  *  still be running under pace, so it must not be run again (decision 28). */
-function mayStillRun(cause: string): string {
+function mayStillRun(binary: string, cause: string): string {
+  // By the path it ran under: a fetched pace is not on the agent's PATH.
+  const pace = shellQuote(binary)
   return (
     `pace: this command was started under pace and its result was lost (${cause}). ` +
-    'It may still be running or queued: do not run it again. `pace status` lists running and waiting jobs; ' +
-    '`pace history` shows it once it has ended.'
+    `It may still be running or queued: do not run it again. \`${pace} status\` lists running and waiting jobs; ` +
+    `\`${pace} history\` shows it once it has ended.`
   )
 }
 
@@ -267,7 +272,12 @@ async function fetchRelease($: EngineInterface, state: Fetching): Promise<Target
   const url = releaseUrl(version, archive)
   const bytes = await download($, url)
   const got = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)))
-  if (got !== want) throw new FetchError(`${archive} does not match its .sha256`, true)
+  if (got !== want) {
+    throw new FetchError(
+      `${archive} does not match its .sha256 (or another plugin's hook on http.fetch changed its bytes)`,
+      true,
+    )
+  }
 
   // Its own folder in the data folder: the rename below stays on one volume.
   const work = [target.data, `fetch-${crypto.randomUUID()}`].join(sep)
@@ -285,6 +295,12 @@ async function fetchRelease($: EngineInterface, state: Fetching): Promise<Target
       timeoutMs: 60_000,
     })
     if (unpacked.exitCode !== 0) throw new FetchError(`extracting ${archive}: ${unpacked.stderr.trim()}`, true)
+    // Nothing but a regular file is made executable or run: not a link the
+    // archive could carry to somewhere else.
+    const unpackedStat = await $.fs.stat(extracted).catch(() => undefined)
+    if (unpackedStat?.kind !== 'file' || unpackedStat.isLink) {
+      throw new FetchError(`${name} in ${archive} is not a regular file`, true)
+    }
     if (platform !== 'windows') {
       const chmod = await $.process.run(['chmod', '755', extracted], { timeoutMs: 5000 })
       if (chmod.exitCode !== 0) throw new FetchError(`chmod: ${chmod.stderr.trim()}`, true)
@@ -300,24 +316,63 @@ async function fetchRelease($: EngineInterface, state: Fetching): Promise<Target
       // cannot be replaced: theirs will do.
       if (!(await answers($, target.path, version))) throw err
     }
+    await removeOtherVersions($, target)
     return target
   } finally {
     for (const path of [archivePath, extracted, work]) await $.fs.remove(path).catch(() => undefined)
   }
 }
 
-/** A release file's body as bytes, or the reason it could not be had. */
+/** The most body `$.http.stream` reads: the engine's limit, not a choice. */
+const BODY_LIMIT = 4 * 1024 * 1024
+
+/**
+ * A release file's body as bytes, or the reason it could not be had. A HEAD
+ * first learns its size, to refuse one over the engine's body limit before
+ * reading it, and to tell a body changed on the way from a bad archive: where
+ * any plugin hooks `http.fetch` (or `http.*`, `*`), the engine hands the body
+ * over as their text, re-encoded, and the module cannot ask whether one does.
+ */
 async function download($: EngineInterface, url: string): Promise<Uint8Array> {
-  const parts: Uint8Array[] = []
+  const overLimit = (size: number) =>
+    new FetchError(`${url} is ${size} bytes, over the ${BODY_LIMIT}-byte limit on a plugin's download`, true)
+  let expected: number | undefined
   try {
-    const stream = $.http.stream(url, { timeoutMs: 120_000 }, { as: 'bytes' })
-    for await (const chunk of stream) if (chunk.base64 !== undefined) parts.push(fromBase64(chunk.base64))
-    const { ok, status } = await stream.result
-    if (!ok) throw httpFailure(status, url)
+    const head = await $.http.fetch(url, { method: 'HEAD', timeoutMs: 30_000 })
+    if (!head.ok) throw httpFailure(head.status, url)
+    const length = Number(head.headers['content-length'])
+    if (Number.isSafeInteger(length) && length > 0) expected = length
   } catch (err) {
     throw err instanceof FetchError ? err : new FetchError(`${url}: ${String(err)}`, false)
   }
-  const bytes = new Uint8Array(parts.reduce((n, p) => n + p.length, 0))
+  if (expected !== undefined && expected > BODY_LIMIT) throw overLimit(expected)
+
+  const parts: Uint8Array[] = []
+  let size = 0
+  try {
+    const stream = $.http.stream(url, { timeoutMs: 120_000 }, { as: 'bytes' })
+    for await (const chunk of stream) {
+      if (chunk.base64 === undefined) continue
+      const part = fromBase64(chunk.base64)
+      parts.push(part)
+      size += part.length
+    }
+    const { ok, status } = await stream.result
+    if (!ok) throw httpFailure(status, url)
+  } catch (err) {
+    if (err instanceof FetchError) throw err
+    // Cut off at the engine's limit: the same again next time.
+    if (size >= BODY_LIMIT) throw overLimit(size)
+    throw new FetchError(`${url}: ${String(err)}`, false)
+  }
+  if (expected !== undefined && size !== expected) {
+    throw new FetchError(
+      `${url} arrived as ${size} bytes, not the ${expected} the server sent: another plugin's hook on ` +
+        'http.fetch re-encodes downloads',
+      true,
+    )
+  }
+  const bytes = new Uint8Array(size)
   let at = 0
   for (const part of parts) {
     bytes.set(part, at)
@@ -326,11 +381,27 @@ async function download($: EngineInterface, url: string): Promise<Uint8Array> {
   return bytes
 }
 
-/** A non-2xx answer: final for a 4xx (a release not published, or assets of
- *  a private repository, which need a GitHub login), passing for a 5xx. */
+/** A non-2xx answer: final for most 4xx (a release not published, or assets
+ *  of a private repository, which need a GitHub login); passing for a 5xx and
+ *  for those that say "not now": 403 (GitHub's rate limit), 408 and 429. */
 function httpFailure(status: number, url: string): FetchError {
   const why = status === 404 ? ': no such release, or the repository is private' : ''
-  return new FetchError(`${url} answered ${status}${why}`, status < 500)
+  const mayPass = status >= 500 || status === 403 || status === 408 || status === 429
+  return new FetchError(`${url} answered ${status}${why}`, !mayPass)
+}
+
+/** Takes out the binaries fetched for other plugin versions, after this one's
+ *  is in place; one that will not go (running, on Windows) stays. */
+async function removeOtherVersions($: EngineInterface, target: Target): Promise<void> {
+  const bin = [target.data, 'bin'].join(target.sep)
+  const entries = await $.fs.list(bin).catch(() => [])
+  for (const entry of entries) {
+    if (entry.name === target.version || entry.kind !== 'dir' || entry.isLink) continue
+    const dir = [bin, entry.name].join(target.sep)
+    const inside = await $.fs.list(dir).catch(() => [])
+    for (const file of inside) await $.fs.remove([dir, file.name].join(target.sep)).catch(() => undefined)
+    await $.fs.remove(dir).catch(() => undefined)
+  }
 }
 
 function fromBase64(text: string): Uint8Array {
