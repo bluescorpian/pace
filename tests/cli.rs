@@ -61,6 +61,19 @@ fn assert_only_pace_lines(stderr: &str) {
     }
 }
 
+/// The one JSON document a `--json` report printed, checked for its schema
+/// version.
+fn json_doc(out: &Output) -> serde_json::Value {
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout).expect(&stdout);
+    assert_eq!(doc["version"], 1, "{stdout}");
+    doc
+}
+
+const GIB: u64 = 1 << 30;
+
 #[test]
 fn runs_the_command_and_passes_its_output_and_exit_status_through() {
     let dir = state("passthrough");
@@ -110,6 +123,54 @@ fn status_lists_nothing_on_an_empty_queue() {
     let out = run(pace(&dir, "8G/16G").arg("status"));
     assert!(out.status.success());
     assert!(text(&out.stdout).contains("no jobs running or waiting"));
+    let doc = json_doc(&run(pace(&dir, "8G/16G").args(["status", "--json"])));
+    assert_eq!(doc["jobs"], serde_json::json!([]));
+}
+
+#[test]
+fn json_is_a_flag_of_the_reports_only() {
+    let dir = state("json-flag");
+    // Before the command or `--` it is pace's; after, the command's.
+    let doc = json_doc(&run(pace(&dir, "8G/16G")
+        .env("PACE_PRESSURE", "none")
+        .args(["why", "--json", "--", PACE, "--version"])));
+    assert_eq!(doc["command"], serde_json::json!([PACE, "--version"]));
+    let out = run(pace(&dir, "8G/16G")
+        .env("PACE_PRESSURE", "none")
+        .args(["why", PACE, "--json"]));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let report = text(&out.stdout);
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&report).is_err(),
+        "{report}"
+    );
+    assert!(report.contains("--json"), "{report}");
+
+    // The run form warns and still runs the command.
+    let out = run(pace(&dir, "8G/16G").args(["--json", PACE, "--version"]));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        format!("pace {}\n", env!("CARGO_PKG_VERSION"))
+    );
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("warning") && stderr.contains("--json"),
+        "{stderr}"
+    );
+    assert_only_pace_lines(&stderr);
+
+    for args in [
+        &["status", "--json", "extra"][..],
+        &["status", "--bogus"],
+        &["history", "--json", "--json"],
+        &["history", "x"],
+    ] {
+        let out = run(pace(&dir, "8G/16G").args(args));
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert_only_pace_lines(&text(&out.stderr));
+    }
 }
 
 #[test]
@@ -303,6 +364,34 @@ fn two_jobs_that_cannot_both_fit_run_in_turn() {
     let listing = text(&status.stdout);
     assert!(listing.contains("running"), "{listing}");
     assert!(listing.contains("waiting"), "{listing}");
+
+    let doc = json_doc(&run(pace(&dir, "6G/16G").args(["status", "--json"])));
+    let jobs_json = doc["jobs"].as_array().unwrap();
+    assert_eq!(jobs_json.len(), 2, "{doc}");
+    let states: Vec<&str> = jobs_json
+        .iter()
+        .map(|j| j["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, ["running", "waiting"], "{doc}");
+    for job in jobs_json {
+        assert!(job["id"].is_u64(), "{doc}");
+        assert_eq!(job["class"], "normal", "{doc}");
+        assert_eq!(job["expected_mem"], 4 * GIB, "{doc}");
+        assert!(job["arrived_ms"].as_u64().unwrap() <= doc["now_ms"].as_u64().unwrap());
+        assert_eq!(job["cwd"], work.to_str().unwrap(), "{doc}");
+        assert!(job["command"].is_array(), "{doc}");
+        assert!(job.get("started_ms").is_some() && job.get("measured_mem").is_some());
+    }
+    assert!(jobs_json[0]["started_ms"].is_u64(), "{doc}");
+    assert!(jobs_json[1]["started_ms"].is_null(), "{doc}");
+    assert!(
+        jobs_json[1]["command"][2]
+            .as_str()
+            .unwrap()
+            .contains("b.ran"),
+        "{doc}"
+    );
+    assert_eq!(doc["memory"]["total"], 16 * GIB, "{doc}");
 
     release(&work, "a");
     assert!(finish(first).status.success());
@@ -1003,11 +1092,32 @@ fn a_seen_peak_sets_the_expected_memory_and_why_starts_nothing() {
     let report = why(&dir, &work, &cmd);
     assert!(report.contains("expected memory: 5.0 GiB"), "{report}");
     assert!(report.contains("would start now"), "{report}");
+    let doc = json_doc(&run(pace(&dir, "6G/16G")
+        .current_dir(&work)
+        .env("PACE_PRESSURE", "none")
+        .args(["why", "--json"])
+        .args(&cmd)));
+    assert_eq!(doc["verdict"], "start", "{doc}");
+    assert!(doc["wait"].is_null(), "{doc}");
+    assert_eq!(doc["expected_mem"]["bytes"], 5 * GIB, "{doc}");
 
     // Beside a running 2G job, 4G of 6G is free: the 5G job would wait.
     let first = held(&dir, &work, "a", "2G");
     let report = why(&dir, &work, &cmd);
     assert!(report.contains("would wait"), "{report}");
+    let doc = json_doc(&run(pace(&dir, "6G/16G")
+        .current_dir(&work)
+        .env("PACE_PRESSURE", "none")
+        .args(["why", "--json"])
+        .args(&cmd)));
+    assert_eq!(doc["verdict"], "wait", "{doc}");
+    assert_eq!(doc["expected_mem"]["bytes"], 5 * GIB, "{doc}");
+    assert_eq!(doc["expected_mem"]["from"], "history", "{doc}");
+    let wait = &doc["wait"];
+    assert_eq!(wait["reason"], "memory", "{doc}");
+    assert_eq!(wait["need"], 5 * GIB, "{doc}");
+    assert!(wait["free"].as_i64().unwrap() < (5 * GIB) as i64, "{doc}");
+    assert_eq!(wait["running_jobs"], 1, "{doc}");
     // And a real run of it queues.
     let second = pace(&dir, "6G/16G")
         .current_dir(&work)
@@ -1186,6 +1296,24 @@ fn every_run_is_recorded_and_history_is_bounded_per_command() {
         .filter_map(|r| r.split_whitespace().nth(2))
         .collect();
     assert_eq!(exits, ["4", "5"], "{listing}");
+
+    let doc = json_doc(&run(pace(&dir, "8G/16G").args(["history", "--json"])));
+    let runs = doc["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 3, "{doc}");
+    let shell_runs: Vec<&serde_json::Value> = runs
+        .iter()
+        .filter(|r| r["command"] == serde_json::json!(cmd))
+        .collect();
+    let codes: Vec<i64> = shell_runs
+        .iter()
+        .map(|r| r["exit_code"].as_i64().unwrap())
+        .collect();
+    assert_eq!(codes, [4, 5], "{doc}");
+    for r in &shell_runs {
+        assert_eq!(r["peak_mem"], GIB, "{doc}");
+        assert!(r["ended_ms"].is_u64() && r["duration_ms"].is_u64(), "{doc}");
+        assert!(r["name"].is_null(), "{doc}");
+    }
 
     #[cfg(unix)]
     {
