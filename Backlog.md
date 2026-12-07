@@ -89,6 +89,11 @@ make adoption easier:
   (Two accounts on one machine) come from reading the code and have not
   been tried with a second account; macOS steps are unwritten (check
   `dseditgroup` on a Mac).
+- Claude Code paths stated in `claude-code/README.md` but never run live:
+  a wrapped command inside the sandbox (and the claim that Linux's sandbox
+  ignores an allow-listed path that does not exist yet), a subagent's
+  command running in its own worktree under `isolation: "worktree"`, and
+  the desktop app's Plugins > Add marketplace steps.
 - Windows lowered priority: CI runners already run below normal, so the
   probe cannot tell set from inherited priority.
 - `nix build` tried on x86_64-linux only, and CI does not run it: the
