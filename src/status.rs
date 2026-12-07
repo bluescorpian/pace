@@ -106,6 +106,9 @@ struct Job {
     expected_mem: u64,
     /// Its last measured memory, in bytes; null until measured.
     measured_mem: Option<u64>,
+    /// How long it is expected to run, in ms: the median of its recent
+    /// successful runs (decision 20); null for a job with none.
+    expected_duration_ms: Option<u64>,
     /// When it joined the queue, in ms since the Unix epoch.
     arrived_ms: u64,
     /// When it started, in ms since the Unix epoch; null while waiting.
@@ -143,6 +146,7 @@ impl Job {
             aged_from: (class != r.priority).then_some(r.priority),
             expected_mem: r.expected_mem,
             measured_mem: r.measured_mem,
+            expected_duration_ms: r.expected_duration_ms,
             arrived_ms: r.arrived_ms,
             started_ms: r.started_ms,
             pid: r.root.map_or(r.wrapper.pid, |root| root.pid),
