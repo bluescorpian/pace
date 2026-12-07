@@ -408,6 +408,34 @@ fn two_jobs_that_cannot_both_fit_run_in_turn() {
 }
 
 #[test]
+fn status_json_reports_a_jobs_expected_duration_once_it_has_a_success() {
+    let dir = state("expected-duration");
+    let work = scratch("expected-duration-work");
+    let expected = |dir: &Path| {
+        let doc = json_doc(&run(pace(dir, "6G/16G").args(["status", "--json"])));
+        let jobs = doc["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 1, "{doc}");
+        jobs[0]["expected_duration_ms"].clone()
+    };
+
+    // No recorded run: the field is present and null.
+    let first = held(&dir, &work, "a", "1G");
+    assert!(expected(&dir).is_null());
+    release(&work, "a");
+    assert!(finish(first).status.success());
+
+    // The same command again, now with one successful run behind it.
+    for ext in ["started", "release"] {
+        std::fs::remove_file(work.join(format!("a.{ext}"))).unwrap();
+    }
+    let second = held(&dir, &work, "a", "1G");
+    let ms = expected(&dir);
+    assert!(ms.as_u64().is_some_and(|ms| ms > 0), "{ms}");
+    release(&work, "a");
+    assert!(finish(second).status.success());
+}
+
+#[test]
 fn a_job_started_inside_another_runs_at_once_and_records_nothing() {
     // Marked: the outer job holds 4G of 6G, so this would queue were it not
     // inside that job. The inner command lists the queue.
