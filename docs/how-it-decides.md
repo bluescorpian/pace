@@ -12,9 +12,9 @@ or overloads it with one big build. Each number below is a setting in
   have been promised and not yet grown into.
 - **CPU.** Each job is booked the mean cores its recent runs used (a
   command never seen books the whole machine), and starts only if its
-  booking fits beside the others'. If its last run used nearly all the
-  cores it was told, it is booked one more, so a booking lowered by one
-  slow run can climb back. That is the default rule; the
+  booking fits beside the others'. If its last run kept nearly all the
+  cores it was told busy on average, it is booked one more, so a booking
+  lowered by one slow run can climb back. That is the default rule; the
   `cpu_rule` setting switches to one that watches measured CPU use, or
   leaves CPU out. Under the default rule the job is told its booking
   through `PACE_CORES` and the tools' own parallelism variables (Cargo's

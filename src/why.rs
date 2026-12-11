@@ -338,8 +338,8 @@ struct CoresJson {
     /// The cores it would book under the reserve rule; null under the
     /// others, or when the cores are unknown.
     books: Option<u32>,
-    /// One more than the cores its newest run was told, when that run used
-    /// nearly all of them (`cpu_capped_pct`) and this is above the mean,
+    /// One more than the cores its newest run was told, when that run's
+    /// mean use was nearly all of them (`cpu_capped_pct`) and this is above the mean,
     /// which `typical` then is; else null.
     probe: Option<u32>,
 }

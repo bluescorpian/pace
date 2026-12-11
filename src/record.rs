@@ -176,7 +176,7 @@ pub struct Record {
     pub history_nearby: Option<bool>,
     /// The cores the job is expected to use: the mean, over its recent
     /// runs, of the cores each used on average, or one more than its newest
-    /// run was told if that run used nearly all of them (decision 16; see
+    /// run was told if that run kept nearly all of them busy (decision 16; see
     /// `estimate::typical_cores`). Every copy books it as written, whichever
     /// way it was worked out. Unknown for a job never seen, and in a record
     /// from before rules 4: such a job books every core under the reserve

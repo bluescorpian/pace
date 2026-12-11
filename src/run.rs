@@ -211,8 +211,8 @@ pub fn describe_mem(mem: &MemEstimate, settings: &Settings) -> String {
 pub fn describe_cores(estimate: Option<&CoresEstimate>, cores: u32, settings: &Settings) -> String {
     let typical = match estimate {
         Some(c) if let Some(probe) = c.probe => format!(
-            "{:.1}: of {} recent run{} {}, the newest used nearly all the {} core{} it was \
-             told, so it is given one more",
+            "{:.1}: of {} recent run{} {}, the newest kept nearly all the {} core{} it was \
+             told busy, so it is given one more",
             c.cores,
             c.runs,
             if c.runs == 1 { "" } else { "s" },

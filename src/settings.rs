@@ -198,16 +198,16 @@ pub struct Settings {
     pub cpu_rule: CpuRule,
 
     /// Under the reserve rule, the share of the cores a job was told, in
-    /// percent, that its peak use must reach for the run to count as held
+    /// percent, that its mean use must reach for the run to count as held
     /// by them (see `estimate::typical_cores`). When a job's newest run was
     /// held, its next booking is at least one core more than it was told:
     /// a job told N cores that honours it cannot use more, so without this
     /// its booking could only hold or fall, and one run slowed by load from
-    /// outside the queue would lower it for good. Starting value 90: the
-    /// peak is the most used over one sampling interval, so a job saturating
-    /// its cores reads a little under them, while one peaking well under
-    /// what it was given was not short of cores. Erring low books one core
-    /// more than needed for one run.
+    /// outside the queue would lower it for good. Starting value 90: a fully
+    /// parallel job's mean is pulled a little under its cores by starting
+    /// up and by its last stragglers, while one well under what it was
+    /// given was not short of cores. Erring low books one core more than
+    /// needed for one run.
     pub cpu_capped_pct: f64,
 
     /// Under the live rule, the line measured CPU use must be under for a

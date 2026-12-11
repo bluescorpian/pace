@@ -84,15 +84,19 @@ pub struct CoresEstimate {
 /// counted. None for a job never seen.
 ///
 /// When the newest of those runs was told N cores (decision 17) and its
-/// peak reached `cpu_capped_pct` of them, it may have been held back by N,
-/// so the estimate is at least N + 1: a job told N that honours it cannot
-/// use more, and without this probe its booking could only hold or fall,
-/// one run slowed by load from outside the queue lowering it for good. Held
-/// runs still join the mean, which keeps a tool that ignores what it is told
-/// from being booked under what it uses. Only the newest run is looked at,
-/// so a probe that finds the job did not need the extra core books it for
-/// that one run alone, and a job that keeps filling what it is told grows a
-/// core per run.
+/// mean use reached `cpu_capped_pct` of them, it kept nearly all N busy and
+/// may have been held back by N, so the estimate is at least N + 1: a job
+/// told N that honours it cannot use more, and without this probe its
+/// booking could only hold or fall, one run slowed by load from outside
+/// the queue lowering it for good. Held runs still join the mean, which
+/// keeps a tool that ignores what it is told from being booked under what
+/// it uses. Only the newest run is looked at, so a probe that finds the job
+/// did not need the extra core books it for that one run alone, and a job
+/// that keeps filling what it is told grows a core per run. The mean, not
+/// the peak, decides: a tool told N starts N workers, so any job with a
+/// parallel phase peaks near N on every run and would climb to the
+/// machine's cores. A job with serial phases never fires the probe and
+/// settles where the ceiling of its mean holds, the average it uses.
 pub fn typical_cores(runs: &[Run], id: &Identity, settings: &Settings) -> Option<CoresEstimate> {
     Tier::ALL.into_iter().find_map(|tier| {
         let found: Vec<&Run> = recent(runs, id, tier, settings, |r| {
@@ -118,11 +122,12 @@ pub fn typical_cores(runs: &[Run], id: &Identity, settings: &Settings) -> Option
     })
 }
 
-/// The cores `run` was told, if its peak reached `cpu_capped_pct` of them.
+/// The cores `run` was told, if its mean use reached `cpu_capped_pct` of
+/// them.
 fn held_by(run: &Run, settings: &Settings) -> Option<u32> {
     let told = run.told_cores?;
-    let peak = run.peak_cores.filter(|p| p.is_finite())?;
-    (peak >= f64::from(told) * settings.cpu_capped_pct / 100.0).then_some(told)
+    let used = run.mean_cores.filter(|m| m.is_finite())?;
+    (used >= f64::from(told) * settings.cpu_capped_pct / 100.0).then_some(told)
 }
 
 /// A job's expected duration: the median of the durations of `runs` recent
