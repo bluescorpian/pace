@@ -11,7 +11,7 @@ in the private `bluescorpian/pace-archive` repository.
 `nix develop -c scripts/gate`: fmt check, clippy with warnings denied for
 this host and, check-only, for `x86_64-pc-windows-msvc` and
 `aarch64-apple-darwin`, the tests (the mod's `line.ts` under Node), actionlint, and shellcheck on the
-shell shim and `install.sh`. The toolchain and its cross targets are pinned in
+shell shim, `install.sh` and `bench/setup`. The toolchain and its cross targets are pinned in
 `rust-toolchain.toml`, which both the flake and CI's rustup read. CI
 (`.github/workflows/ci.yml`) runs on Linux, macOS and Windows on every
 push to `origin`; the local gate only type-checks macOS and Windows, so

@@ -97,6 +97,21 @@
             pkgs.nodejs_22
           ];
         };
+        # The public benchmark (bench/README.md): builds pace and the replay,
+        # and holds every toolchain the batch's repositories use, so a run
+        # on another machine uses the same versions.
+        bench = pkgs.mkShell {
+          packages = [
+            (toolchain pkgs)
+            pkgs.nodejs_22
+            pkgs.pnpm
+            pkgs.go
+            pkgs.git
+            # typst-cli links OpenSSL.
+            pkgs.pkg-config
+            pkgs.openssl
+          ];
+        };
       });
     };
 }

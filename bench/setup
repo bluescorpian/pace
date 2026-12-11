@@ -1,0 +1,101 @@
+#!/bin/sh
+# Sets up the public benchmark (bench/README.md): checks out each
+# repository below at its pinned commit into COPIES git worktrees under
+# ROOT, as agents working in several worktrees would have them, installs
+# each copy's dependencies (the only step that needs the network), and
+# writes ROOT/batch.toml from bench/batch.toml.in. Run it in the bench
+# dev shell, which holds the toolchains:
+#
+#   nix develop .#bench -c bench/setup [ROOT] [COPIES]
+#
+# ROOT defaults to ~/pace-bench and COPIES to 2. Running it again reuses
+# what is there and rewrites the batch.
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=${1:-"$HOME/pace-bench"}
+copies=${2:-2}
+
+case $copies in
+'' | *[!0-9]* | 0)
+    echo "setup: COPIES must be a whole number above 0, not '$copies'" >&2
+    exit 2
+    ;;
+esac
+for tool in git node pnpm cargo go pkg-config; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "setup: $tool not found; run this in nix develop .#bench" >&2
+        exit 1
+    fi
+done
+mkdir -p "$root"
+root=$(cd "$root" && pwd)
+
+# name, repository, commit. A commit changes the measured work: change it
+# only between published results, and say so beside them.
+repos='vue https://github.com/vuejs/core c38f697f17840716c2ce6cdaba26ed7853b1c1e3
+typst https://github.com/typst/typst 1af45c6794f447ea298468aaf4fe651997987d3d
+gh https://github.com/cli/cli 402901daf95f1035868ff9b3ca73ed4e5a9c9e5c'
+
+# Installs one copy's dependencies, with the same environment its jobs
+# get in bench/batch.toml.in.
+install() {
+    name=$1 dir=$2 n=$3
+    case $name in
+    vue)
+        # The e2e tests are not in the batch; skip their browser download.
+        (cd "$dir" && PUPPETEER_SKIP_DOWNLOAD=1 pnpm install --frozen-lockfile)
+        ;;
+    typst)
+        (cd "$dir" && cargo fetch --locked)
+        ;;
+    gh)
+        mkdir -p "$root/cache/gh-$n"
+        (cd "$dir" && GOCACHE="$root/cache/gh-$n" GOTOOLCHAIN=local go mod download)
+        ;;
+    *)
+        echo "setup: no install step for $name" >&2
+        exit 1
+        ;;
+    esac
+}
+
+echo "$repos" | while read -r name url commit; do
+    src="$root/src/$name"
+    if [ ! -d "$src" ]; then
+        git init -q "$src"
+    fi
+    if ! git -C "$src" cat-file -e "$commit^{commit}" 2>/dev/null; then
+        echo "setup: fetching $url at $commit"
+        git -C "$src" fetch -q --depth 1 "$url" "$commit"
+    fi
+    n=1
+    while [ "$n" -le "$copies" ]; do
+        dir="$root/$name-$n"
+        if [ ! -d "$dir" ]; then
+            git -C "$src" worktree add -q --detach "$dir" "$commit"
+        fi
+        head=$(git -C "$dir" rev-parse HEAD)
+        if [ "$head" != "$commit" ]; then
+            echo "setup: $dir is at $head, not $commit; remove it and run setup again" >&2
+            exit 1
+        fi
+        echo "setup: installing $name-$n"
+        install "$name" "$dir" "$n"
+        n=$((n + 1))
+    done
+done
+
+batch="$root/batch.toml"
+{
+    echo "# The public benchmark's batch: bench/batch.toml.in with $copies copies"
+    echo "# under $root, written by bench/setup."
+    n=1
+    while [ "$n" -le "$copies" ]; do
+        echo
+        echo "# Copy $n."
+        grep -v '^#' "$here/batch.toml.in" | sed -e "s|@ROOT@|$root|g" -e "s|@N@|$n|g"
+        n=$((n + 1))
+    done
+} >"$batch"
+echo "setup: wrote $batch"

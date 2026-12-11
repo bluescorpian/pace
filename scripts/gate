@@ -16,6 +16,6 @@ for target in x86_64-pc-windows-msvc aarch64-apple-darwin; do
 done
 cargo test --locked
 actionlint
-shellcheck src/shim/pace.sh install.sh
+shellcheck src/shim/pace.sh install.sh bench/setup
 # The mod's pure modules (TypeScript; Node strips the types).
 node --test tests/mod/*.test.ts
