@@ -16,8 +16,15 @@ show that pace gets more work done in the same time than not using it.
 The batch, its setup and how to run it are in `bench/README.md`; the
 unrestricted baseline has no memory cap because Harry chose the honest
 baseline over a cgroup cap, accepting that it may take the desktop down.
-Left: run it on the desktop (all four modes, more than once to see the
-spread), then put the table and the machine it ran on in the README.
+First run (desktop, 12 cores, 31 GB, two copies, 14 jobs): serial 16m51s,
+reserve 15m40s with no failures, live 16m13s with 1 false failure,
+unrestricted 15m58s with 2 false failures (vitest timeouts), no kills in
+any mode. The batch's memory peaks add up to 23 GB, under the machine's
+31 GB, and every job already uses all cores, so starting everything at
+once has no memory to exhaust and no idle CPU to fill: the run shows
+pace's correctness benefit, not a speed one. Left: a batch whose peaks
+exceed memory (more copies or more memory-heavy jobs) to test the speed
+claim, and repeat runs for the spread, before the README cites numbers.
 
 ## Live check of the plugin's binary fetch
 
