@@ -1,7 +1,9 @@
 //! The replay harness (decision 16): runs a batch of real commands one at a
 //! time, then all at once under each CPU rule, and prints the table Harry
-//! sets the `cpu_rule` default from. Load tests run on the desktop, never on
-//! the laptop he works on (decision 16, docs/design/README.md).
+//! sets the `cpu_rule` default from. It also runs the public benchmark
+//! (`bench/README.md`), which adds the `unrestricted` mode. Load tests run on
+//! the desktop, never on the laptop he works on (decision 16,
+//! docs/design/README.md).
 //!
 //! ```text
 //! replay export [--history FILE] [--minutes 60] [--map FROM=TO]... [--out FILE]
@@ -16,26 +18,41 @@
 //!     Runs the batch in each mode, in order: `serial` runs its commands one
 //!     at a time; `reserve`, `live` and `off` (memory alone) start them all
 //!     at once under pace with that `cpu_rule`, so pace decides what runs
-//!     together. Every mode runs under pace, each in a state directory of
-//!     its own; the concurrent modes start from the history the serial run
+//!     together. These modes run under pace, each in a state directory of
+//!     its own; the concurrent ones start from the history the serial run
 //!     recorded, so both rules see the same estimates. A command that fails
 //!     in a concurrent mode is run again alone afterwards: if it passes
 //!     then, the failure was false. Without --confirm it only says what it
 //!     would run.
 //!
+//!     `unrestricted` starts every command at once directly, with no pace
+//!     and no memory cap: the baseline of agents launching their commands
+//!     with nothing in between, which the benchmark compares pace against.
+//!     It can exhaust the machine's memory, so it runs only when --modes
+//!     names it; the default modes leave it out. Its failures are re-run
+//!     alone without pace too.
+//!
+//!     A job may give `env`, a table of variables set for its command, and
+//!     `reset`, a command run in its directory before every mode and before
+//!     a re-run, untimed, to undo what earlier runs left behind (build
+//!     outputs, caches), so that each mode starts from the same cold
+//!     state. Every job's reset runs, one at a time, before the mode's
+//!     clock starts; a reset that fails ends the run.
+//!
 //!     --host must name this machine (its hostname): the run is refused
 //!     anywhere else, so a command meant for the desktop cannot load the
 //!     laptop. --pace defaults to the `pace` built beside this harness, and
 //!     its version must match. --config is a TOML table of settings added
-//!     to every mode's config.toml; it must not set `cpu_rule`.
+//!     to every pace mode's config.toml; it must not set `cpu_rule`.
 //!
 //!     If pace falls back to running a command unqueued in a concurrent
-//!     mode (a `pace: warning: ... running the command unqueued` line), that
-//!     command ran unrestricted, which the replay must not do: the mode's
-//!     jobs are stopped (SIGTERM) and the run ends, with the table so far.
-//!     So does any warning about the config in any mode, since pace would
-//!     then be running on starting values, not the mode's rule. Every
-//!     other `pace: warning:` line is counted in the table.
+//!     pace mode (a `pace: warning: ... running the command unqueued`
+//!     line), that command ran unrestricted under the label of a pace
+//!     mode, which the replay must not do: the mode's jobs are stopped
+//!     (SIGTERM) and the run ends, with the table so far. So does any
+//!     warning about the config in any mode, since pace would then be
+//!     running on starting values, not the mode's rule. Every other
+//!     `pace: warning:` line is counted in the table.
 //! ```
 //!
 //! Output goes to DIR, by default `pace-replay/replay-<unix time>` in the
@@ -43,8 +60,10 @@
 //! repository: the batch, `results.json` and the logs hold command lines,
 //! which can carry secrets (decision 14). On Unix every directory it
 //! creates is private to the user (0700) and every file 0600. DIR holds
-//! `table.md`, `results.json` with every run, each mode's state directory
-//! and each command's output in `<mode>/logs/`.
+//! `table.md`, `results.json` with every run, each pace mode's state
+//! directory and each command's output in `<mode>/logs/`. The table and
+//! results are rewritten after every mode, so a mode that takes the
+//! machine down leaves the ones before it on disk.
 //!
 //! On the desktop (`ssh desktop`), once Harry has agreed the batch and the
 //! machine is up, with the batch's repositories checked out and their
@@ -68,7 +87,7 @@
 //! Nothing else heavy should run on the machine meanwhile: it would count
 //! against both rules unevenly.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -115,6 +134,12 @@ struct Item {
     mean_cores: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     peak_mem: Option<String>,
+    /// Variables set for the command (and its reset).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    env: BTreeMap<String, String>,
+    /// Run in `cwd` before every mode, untimed, to start it cold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reset: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -245,6 +270,8 @@ fn export(args: &[String]) -> Result<(), String> {
             mean_cores: (!cores.is_empty())
                 .then(|| (cores.iter().sum::<f64>() / cores.len() as f64 * 10.0).round() / 10.0),
             peak_mem: peak.map(pace::size::format),
+            env: BTreeMap::new(),
+            reset: None,
         };
         candidates.push((item, secs, group.len(), last));
     }
@@ -359,7 +386,11 @@ struct Row {
     aborted: Option<String>,
 }
 
-const MODES: [&str; 4] = ["serial", "reserve", "live", "off"];
+const MODES: [&str; 5] = ["serial", "reserve", "live", "off", UNRESTRICTED];
+
+/// The mode that starts every command at once without pace. Only a
+/// `--modes` that names it runs it.
+const UNRESTRICTED: &str = "unrestricted";
 
 fn run(args: &[String]) -> Result<(), String> {
     let args = parse_args(args, &["--confirm"])?;
@@ -374,6 +405,9 @@ fn run(args: &[String]) -> Result<(), String> {
     if batch.job.is_empty() {
         return Err(format!("{batch_path} has no [[job]]"));
     }
+    if let Some(i) = batch.job.iter().position(|j| j.command.is_empty()) {
+        return Err(format!("{batch_path}: job {i} has an empty command"));
+    }
     let modes: Vec<String> = args
         .value("--modes")
         .unwrap_or("serial,reserve,live")
@@ -386,23 +420,28 @@ fn run(args: &[String]) -> Result<(), String> {
             MODES.join(", ")
         ));
     }
-    let pace = match args.value("--pace") {
-        // Commands run in their own directories, so a relative path is made
-        // absolute here; a bare name is left for PATH.
-        Some(path) if Path::new(path).components().count() > 1 => {
-            std::path::absolute(path).map_err(|err| format!("cannot resolve {path}: {err}"))?
-        }
-        Some(path) => PathBuf::from(path),
-        None => sibling_pace()?,
+    let pace = if modes.iter().all(|m| m == UNRESTRICTED) {
+        None
+    } else {
+        let pace = match args.value("--pace") {
+            // Commands run in their own directories, so a relative path is
+            // made absolute here; a bare name is left for PATH.
+            Some(path) if Path::new(path).components().count() > 1 => {
+                std::path::absolute(path).map_err(|err| format!("cannot resolve {path}: {err}"))?
+            }
+            Some(path) => PathBuf::from(path),
+            None => sibling_pace()?,
+        };
+        check_version(&pace)?;
+        Some(pace)
     };
-    check_version(&pace)?;
     let extra_config = match args.value("--config") {
         Some(path) => extra_config(path)?,
         None => toml::Table::new(),
     };
     let expected: f64 = batch.job.iter().filter_map(|j| j.expected_secs).sum();
     eprintln!(
-        "replay: {} commands, {} one at a time by their recorded successes; modes {}; pace at {}",
+        "replay: {} commands, {} one at a time by their recorded successes; modes {}; {}",
         batch.job.len(),
         match expected {
             0.0 => "length unknown".to_string(),
@@ -412,7 +451,8 @@ fn run(args: &[String]) -> Result<(), String> {
             ),
         },
         modes.join(", "),
-        pace.display()
+        pace.as_ref()
+            .map_or("no pace".into(), |p| format!("pace at {}", p.display()))
     );
     if !args.flag("--confirm") {
         return Err("not run: pass --confirm to run the batch".into());
@@ -431,11 +471,26 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut outcomes = vec![];
     let mut seed: Option<PathBuf> = None;
     let mut aborted = None;
+    let mut table_text = String::new();
     for mode in &modes {
-        let state = out.join(mode).join("state");
-        let logs = out.join(mode).join("logs");
-        prepare(&state, mode, &extra_config, seed.as_deref())?;
+        let dir = out.join(mode);
+        if dir.exists() {
+            return Err(format!("{} exists; give a fresh --out", dir.display()));
+        }
+        let state = dir.join("state");
+        let logs = dir.join("logs");
+        let direct = mode == UNRESTRICTED;
+        let under = match &pace {
+            Some(bin) if !direct => {
+                prepare(&state, mode, &extra_config, seed.as_deref())?;
+                Some(Pace { bin, state: &state })
+            }
+            _ => None,
+        };
         private_dir(&logs)?;
+        for (i, item) in batch.job.iter().enumerate() {
+            reset(i, item, &logs.join(format!("{i}.reset.log")))?;
+        }
         eprintln!("replay: mode {mode}: starting");
         let together = mode != "serial";
         let kills_before = Kills::read();
@@ -448,8 +503,7 @@ fn run(args: &[String]) -> Result<(), String> {
             .map(|(i, item)| (i, item, logs.join(format!("{i}.log"))))
             .collect();
         let ctx = ModeRun {
-            pace: &pace,
-            state: &state,
+            pace: under,
             mode,
             together,
         };
@@ -460,18 +514,32 @@ fn run(args: &[String]) -> Result<(), String> {
         if !together {
             seed = Some(state.join(pace::history::FILE_NAME));
         } else if stop.is_none() {
-            // Each failure again, alone, in a state directory of its own.
-            let rerun_state = out.join(mode).join("rerun-state");
-            prepare(&rerun_state, "serial", &extra_config, seed.as_deref())?;
+            // Each failure again, alone: under pace in a state directory of
+            // its own, or for the unrestricted mode directly.
+            let rerun_state = dir.join("rerun-state");
+            let alone_under = match &pace {
+                Some(bin) if !direct => {
+                    prepare(&rerun_state, "serial", &extra_config, seed.as_deref())?;
+                    Some(Pace {
+                        bin,
+                        state: &rerun_state,
+                    })
+                }
+                _ => None,
+            };
             let alone = ModeRun {
-                pace: &pace,
-                state: &rerun_state,
+                pace: alone_under,
                 mode,
                 together: false,
             };
             for result in results.iter_mut().filter(|r| !r.passed()) {
                 eprintln!("replay: mode {mode}: re-running job {} alone", result.index);
                 let item = &batch.job[result.index];
+                reset(
+                    result.index,
+                    item,
+                    &logs.join(format!("{}.alone.reset.log", result.index)),
+                )?;
                 let log = logs.join(format!("{}.alone.log", result.index));
                 let (again, why) = alone.run(&[(result.index, item, log)], Instant::now())?;
                 if let Some(again) = again.into_iter().next() {
@@ -512,24 +580,67 @@ fn run(args: &[String]) -> Result<(), String> {
         );
         rows.push(row);
         outcomes.extend(results);
+        // After every mode, so that one which takes the machine down leaves
+        // the modes before it on disk.
+        table_text = write_results(&out, &rows, &outcomes)?;
         if let Some(why) = stop {
             aborted = Some(format!("mode {mode} stopped: {why}"));
             break;
         }
     }
 
-    let table = table(&rows);
-    print!("{table}");
+    print!("{table_text}");
+    eprintln!("replay: results in {}", out.display());
+    match aborted {
+        Some(why) => Err(format!("{why}; the run ended there")),
+        None => Ok(()),
+    }
+}
+
+/// Writes `table.md` and `results.json` to `out`, and returns the table.
+fn write_results(out: &Path, rows: &[Row], outcomes: &[Outcome]) -> Result<String, String> {
+    let table = table(rows);
     write_private(&out.join("table.md"), &table)?;
     let json = serde_json::json!({ "rows": rows, "runs": outcomes });
     write_private(
         &out.join("results.json"),
         &serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?,
     )?;
-    eprintln!("replay: results in {}", out.display());
-    match aborted {
-        Some(why) => Err(format!("{why}; the run ended there")),
-        None => Ok(()),
+    Ok(table)
+}
+
+/// Runs job `index`'s reset, if it has one, in its directory, its output
+/// to `log`. A reset that fails is an error: the mode would not start
+/// from the state the others started from.
+fn reset(index: usize, item: &Item, log: &Path) -> Result<(), String> {
+    let Some(line) = item.reset.as_deref().filter(|r| !r.is_empty()) else {
+        return Ok(());
+    };
+    let out = private_file(log)?;
+    let err = out.try_clone().map_err(|e| e.to_string())?;
+    let status = Command::new(&line[0])
+        .args(&line[1..])
+        .current_dir(&item.cwd)
+        .envs(&item.env)
+        .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(err)
+        .status()
+        .map_err(|e| {
+            format!(
+                "job {index}: cannot run its reset `{}`: {e}",
+                line.join(" ")
+            )
+        })?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "job {index}: its reset `{}` in {} failed ({status}); its output is in {}",
+            line.join(" "),
+            item.cwd,
+            log.display()
+        ))
     }
 }
 
@@ -717,10 +828,16 @@ fn is_unqueued(warning: &str) -> bool {
 /// How often running jobs are checked for an exit and their logs read.
 const POLL: Duration = Duration::from_millis(200);
 
-/// Runs jobs of one mode under pace in `state`.
-struct ModeRun<'a> {
-    pace: &'a Path,
+/// The pace a mode runs its jobs under, and its state directory.
+struct Pace<'a> {
+    bin: &'a Path,
     state: &'a Path,
+}
+
+/// Runs jobs of one mode: under pace, or with `pace` None (the
+/// unrestricted mode), directly.
+struct ModeRun<'a> {
+    pace: Option<Pace<'a>>,
     mode: &'a str,
     /// Launch every job at once (a concurrent mode); else one at a time.
     together: bool,
@@ -728,16 +845,22 @@ struct ModeRun<'a> {
 
 impl ModeRun<'_> {
     /// Runs `jobs` (index, item, log) and returns their outcomes, in index
-    /// order, and why the mode was stopped, if it was: a warning about the
-    /// config, or (when `together`) a run pace fell back to running
-    /// unqueued. On either, the jobs still running are stopped and no more
+    /// order, and why the mode was stopped, if it was: under pace, a
+    /// warning about the config, or (when `together`) a run pace fell back
+    /// to running unqueued. On either, the jobs still running are stopped and no more
     /// are launched.
     fn run(
         &self,
         jobs: &[(usize, &Item, PathBuf)],
         began: Instant,
     ) -> Result<(Vec<Outcome>, Option<String>), String> {
-        let config = self.state.join(pace::settings::FILE_NAME);
+        let config = self.pace.as_ref().map(|p| {
+            p.state
+                .join(pace::settings::FILE_NAME)
+                .display()
+                .to_string()
+        });
+        let config = config.as_deref();
         let mut pool = Pool {
             running: vec![],
             done: vec![],
@@ -747,7 +870,7 @@ impl ModeRun<'_> {
             if pool.stop.is_some() {
                 break;
             }
-            let child = launch(self.pace, self.state, item, log)?;
+            let child = launch(self.pace.as_ref(), item, log)?;
             pool.running.push(Running {
                 index: *index,
                 item,
@@ -758,12 +881,12 @@ impl ModeRun<'_> {
             if self.together {
                 // So that arrival order is batch order.
                 std::thread::sleep(Duration::from_millis(100));
-                pool.poll(self, &config, began);
+                pool.poll(self, config, began);
             } else {
-                pool.wait_all(self, &config, began);
+                pool.wait_all(self, config, began);
             }
         }
-        pool.wait_all(self, &config, began);
+        pool.wait_all(self, config, began);
         pool.done.sort_by_key(|o| o.index);
         Ok((pool.done, pool.stop))
     }
@@ -784,7 +907,7 @@ struct Pool<'a> {
 }
 
 impl Pool<'_> {
-    fn wait_all(&mut self, run: &ModeRun, config: &Path, began: Instant) {
+    fn wait_all(&mut self, run: &ModeRun, config: Option<&str>, began: Instant) {
         while !self.running.is_empty() {
             std::thread::sleep(POLL);
             self.poll(run, config, began);
@@ -792,9 +915,9 @@ impl Pool<'_> {
     }
 
     /// Reads new log output, collects the jobs that have ended, and stops
-    /// the rest on the first warning that invalidates the mode.
-    fn poll(&mut self, run: &ModeRun, config: &Path, began: Instant) {
-        let config = config.display().to_string();
+    /// the rest on the first warning that invalidates the mode. `config` is
+    /// the mode's pace config, None when it runs without pace.
+    fn poll(&mut self, run: &ModeRun, config: Option<&str>, began: Instant) {
         let mut i = 0;
         while i < self.running.len() {
             let job = &mut self.running[i];
@@ -803,9 +926,9 @@ impl Pool<'_> {
             job.log.read(ended);
             if self.stop.is_none() {
                 self.stop = job.log.warnings.iter().find_map(|w| {
-                    if w.contains(&config) {
+                    if config.is_some_and(|c| w.contains(c)) {
                         Some(format!("pace warned about the mode's config: {w}"))
-                    } else if run.together && is_unqueued(w) {
+                    } else if run.pace.is_some() && run.together && is_unqueued(w) {
                         Some(format!("job {} ran unqueued, unrestricted: {w}", job.index))
                     } else {
                         None
@@ -907,25 +1030,33 @@ fn terminate(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
-/// Starts `item` under pace in `state`, its output to `log`.
-fn launch(
-    pace: &Path,
-    state: &Path,
-    item: &Item,
-    log: &Path,
-) -> Result<std::process::Child, String> {
+/// Starts `item` under `pace`, or directly when it is None, its output to
+/// `log`.
+fn launch(pace: Option<&Pace>, item: &Item, log: &Path) -> Result<std::process::Child, String> {
     let out = private_file(log)?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
-    let mut cmd = Command::new(pace);
-    if let Some(name) = &item.name {
-        cmd.args(["--name", name]);
-    }
-    cmd.arg("--")
-        .args(&item.command)
-        .current_dir(&item.cwd)
-        .env(pace::paths::DIR_ENV, state)
+    let (program, mut cmd) = match pace {
+        Some(pace) => {
+            let mut cmd = Command::new(pace.bin);
+            if let Some(name) = &item.name {
+                cmd.args(["--name", name]);
+            }
+            cmd.arg("--")
+                .args(&item.command)
+                .env(pace::paths::DIR_ENV, pace.state);
+            (pace.bin.display().to_string(), cmd)
+        }
+        None => {
+            let mut cmd = Command::new(&item.command[0]);
+            cmd.args(&item.command[1..]);
+            (item.command[0].clone(), cmd)
+        }
+    };
+    cmd.current_dir(&item.cwd)
+        .envs(&item.env)
         // The real readings and the recorded estimates, whatever the
-        // caller's shell sets; and not nested in a job the harness runs in.
+        // caller's shell or the job's env sets; and not nested in a job the
+        // harness runs in.
         .env_remove(pace::child::JOB_ENV)
         .env_remove(pace::capacity::ENV)
         .env_remove(pace::capacity::PRESSURE_ENV)
@@ -946,7 +1077,7 @@ fn launch(
         cmd.process_group(0);
     }
     cmd.spawn()
-        .map_err(|e| format!("cannot run {}: {e}", pace.display()))
+        .map_err(|e| format!("cannot run {program} in {}: {e}", item.cwd))
 }
 
 #[cfg(unix)]
