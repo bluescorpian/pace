@@ -22,9 +22,15 @@ unrestricted 15m58s with 2 false failures (vitest timeouts), no kills in
 any mode. The batch's memory peaks add up to 23 GB, under the machine's
 31 GB, and every job already uses all cores, so starting everything at
 once has no memory to exhaust and no idle CPU to fill: the run shows
-pace's correctness benefit, not a speed one. Left: a batch whose peaks
-exceed memory (more copies or more memory-heavy jobs) to test the speed
-claim, and repeat runs for the spread, before the README cites numbers.
+pace's correctness benefit, not a speed one. Next, Harry's call: a
+batch that drives the machine into swap, since that is where pace should
+win on time. The desktop has 31 GB of RAM plus 15.6 GB of zram (priority
+5) and a 16 GB swapfile, so the peaks must add up well past 31 GB, and
+zram's compression absorbs some of it. Disk is the limit (about 76 GB
+free, typst about 20 GB a copy), so add memory from more vue and gh copies
+and memory-heavy test and typecheck jobs rather than typst copies. Run all
+four modes twice for the spread, then write the README section. The
+first run's results are on the desktop in `~/pace-bench/results/run-1`.
 
 ## Live check of the plugin's binary fetch
 
