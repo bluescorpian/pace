@@ -40,7 +40,7 @@ item below, since it changes how pace books CPU.
 
 ## Live check of the plugin's binary fetch
 
-The binary fetch (decision 33), once a public release exists: a session
+The binary fetch (decision 33), now that v0.1.0 is public: a session
 with no pace fetches `v<version>` and wraps later commands; GitHub's
 redirect to its asset host; a second session reusing it; extraction on
 macOS and Windows. `register.ts`'s fetch path has no automated test, only
@@ -57,15 +57,6 @@ too; Bun's `node:` modules and `import.meta.url` as used; that
 `pace.enabled` in `settings.json` reaches `amp.configuration` under that
 key, and that a `tool.call` handler's `unsubscribe` takes effect; and what
 `amp plugins list` shows, which might let the plugin see hosted plugins.
-
-## Release v0.1.0
-
-1. `git tag v0.1.0 && git push origin v0.1.0`; the release workflow checks
-   the tag against `Cargo.toml` and `plugin.json` and makes a draft.
-2. Publish the draft.
-3. Decide repo visibility.
-
-Optional: macOS signing and notarisation.
 
 ## Live check of `pace setup`
 
