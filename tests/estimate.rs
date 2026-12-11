@@ -260,3 +260,43 @@ fn typical_cores_are_the_mean_of_recent_runs_skipping_fast_failures() {
     assert!((est.cores - 2.2).abs() < 1e-9, "{est:?}");
     assert_eq!(typical_cores(&[], &build(), &s), None);
 }
+
+#[test]
+fn a_reserve_booking_probes_one_core_up_only_when_the_newest_run_filled_it() {
+    let s = Settings::default();
+    // Oldest first, as history is written.
+    let told = |cores: f64, told: Option<u32>| Run {
+        mean_cores: Some(cores),
+        told_cores: told,
+        ..run(&build(), 60, 0, G)
+    };
+
+    // A parallel job pushed down to 4 by a contended run, then told 4 and
+    // filling them: the next booking is 5, not the mean.
+    let runs = vec![told(8.0, None), told(3.0, None), told(3.9, Some(4))];
+    let est = typical_cores(&runs, &build(), &s).unwrap();
+    assert_eq!(est.probe, Some(5), "{est:?}");
+    assert_eq!(est.cores, 5.0);
+    assert_eq!(est.runs, 3, "a held run still counts in the mean");
+
+    // Only the newest run matters: an older held run never probes.
+    let runs = vec![told(3.9, Some(4)), told(3.0, Some(4))];
+    let est = typical_cores(&runs, &build(), &s).unwrap();
+    assert_eq!(est.probe, None, "{est:?}");
+    assert!((est.cores - 3.45).abs() < 1e-9, "{est:?}");
+
+    // Serial phases: mean well under what it was told never probes.
+    let runs = vec![told(2.0, Some(4)), told(2.0, Some(4))];
+    let est = typical_cores(&runs, &build(), &s).unwrap();
+    assert_eq!((est.probe, est.cores), (None, 2.0));
+
+    // N+1 not above the mean: no probe reported.
+    let runs = vec![told(12.0, None), told(3.8, Some(4))];
+    let est = typical_cores(&runs, &build(), &s).unwrap();
+    assert_eq!(est.probe, None, "{est:?}");
+    assert!((est.cores - 7.9).abs() < 1e-9, "{est:?}");
+
+    // A record from an older copy (no told_cores) never probes.
+    let runs = vec![told(4.0, None)];
+    assert_eq!(typical_cores(&runs, &build(), &s).unwrap().probe, None);
+}
