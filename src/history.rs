@@ -51,6 +51,14 @@ pub struct Run {
     /// The most cores used over one sampling interval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_cores: Option<f64>,
+    /// The cores the job was told it may use under the reserve rule
+    /// (decision 17), when that was fewer than the machine's: a tool
+    /// honouring it could use no more, so a run that used nearly all of it
+    /// may have been held back (`estimate::typical_cores`). None when the
+    /// job was told nothing, or told every core, which binds nothing a tool
+    /// would not do by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told_cores: Option<u32>,
     /// The exit code, or None if the command died by a signal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,

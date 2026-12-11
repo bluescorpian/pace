@@ -67,31 +67,62 @@ pub fn expected_mem(
 }
 
 /// A job's typical cores: the mean of the cores each of `runs` recent runs
-/// found in `tier` used on average.
+/// found in `tier` used on average, or `probe` when that is more.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CoresEstimate {
     pub cores: f64,
     pub tier: Tier,
     pub runs: usize,
+    /// Set when the newest of those runs was held by the cores it was told
+    /// and `cores` is one more than that, above the mean.
+    pub probe: Option<u32>,
 }
 
 /// The cores a job is expected to use (decision 16): the mean, over its
 /// recent runs in the nearest tier that has any, of the cores each used on
 /// average. Fast failures and runs whose CPU was not measured are not
 /// counted. None for a job never seen.
+///
+/// When the newest of those runs was told N cores (decision 17) and its
+/// peak reached `cpu_capped_pct` of them, it may have been held back by N,
+/// so the estimate is at least N + 1: a job told N that honours it cannot
+/// use more, and without this probe its booking could only hold or fall,
+/// one run slowed by load from outside the queue lowering it for good. Held
+/// runs still join the mean, which keeps a tool that ignores what it is told
+/// from being booked under what it uses. Only the newest run is looked at,
+/// so a probe that finds the job did not need the extra core books it for
+/// that one run alone, and a job that keeps filling what it is told grows a
+/// core per run.
 pub fn typical_cores(runs: &[Run], id: &Identity, settings: &Settings) -> Option<CoresEstimate> {
     Tier::ALL.into_iter().find_map(|tier| {
-        let cores: Vec<f64> = recent(runs, id, tier, settings, |r| {
+        let found: Vec<&Run> = recent(runs, id, tier, settings, |r| {
             !r.fast_failure(settings) && r.mean_cores.is_some_and(f64::is_finite)
         })
-        .filter_map(|r| r.mean_cores)
         .collect();
-        (!cores.is_empty()).then(|| CoresEstimate {
-            cores: cores.iter().sum::<f64>() / cores.len() as f64,
+        let cores: Vec<f64> = found.iter().filter_map(|r| r.mean_cores).collect();
+        if cores.is_empty() {
+            return None;
+        }
+        let mean = cores.iter().sum::<f64>() / cores.len() as f64;
+        let probe = found
+            .first()
+            .and_then(|newest| held_by(newest, settings))
+            .map(|told| told.saturating_add(1))
+            .filter(|&probe| f64::from(probe) > mean);
+        Some(CoresEstimate {
+            cores: probe.map_or(mean, f64::from),
             tier,
             runs: cores.len(),
+            probe,
         })
     })
+}
+
+/// The cores `run` was told, if its peak reached `cpu_capped_pct` of them.
+fn held_by(run: &Run, settings: &Settings) -> Option<u32> {
+    let told = run.told_cores?;
+    let peak = run.peak_cores.filter(|p| p.is_finite())?;
+    (peak >= f64::from(told) * settings.cpu_capped_pct / 100.0).then_some(told)
 }
 
 /// A job's expected duration: the median of the durations of `runs` recent

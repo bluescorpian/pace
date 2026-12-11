@@ -175,10 +175,13 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_nearby: Option<bool>,
     /// The cores the job is expected to use: the mean, over its recent
-    /// runs, of the cores each used on average (decision 16). Unknown for a
-    /// job never seen, and in a record from before rules 4: such a job
-    /// books every core under the reserve rule, and counts as every core
-    /// while it settles under the live rule. Added in rules 4.
+    /// runs, of the cores each used on average, or one more than its newest
+    /// run was told if that run used nearly all of them (decision 16; see
+    /// `estimate::typical_cores`). Every copy books it as written, whichever
+    /// way it was worked out. Unknown for a job never seen, and in a record
+    /// from before rules 4: such a job books every core under the reserve
+    /// rule, and counts as every core while it settles under the live rule.
+    /// Added in rules 4.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typical_cores: Option<f64>,
     /// Fields this version does not know, from a newer one: kept as read

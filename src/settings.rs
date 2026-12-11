@@ -187,7 +187,8 @@ pub struct Settings {
 
     /// Which rule holds starts for CPU (decision 16): `reserve`, `live` or
     /// `off`. Under `reserve` each job books the mean cores its recent runs
-    /// used, rounded up (a job never seen books every core), and a job
+    /// used, rounded up (a job never seen books every core; one whose newest
+    /// run was held by its cores, one more: `cpu_capped_pct`), and a job
     /// starts only if its booking fits beside the others'. Under `live` a
     /// job starts while measured CPU use, counting jobs started in the last
     /// `cpu_settle_secs` at their typical size, is under `cpu_line_pct`.
@@ -195,6 +196,19 @@ pub struct Settings {
     /// `reserve` (decision 16), until the replay on Harry's
     /// desktop (examples/replay.rs) shows him both and he sets the default.
     pub cpu_rule: CpuRule,
+
+    /// Under the reserve rule, the share of the cores a job was told, in
+    /// percent, that its peak use must reach for the run to count as held
+    /// by them (see `estimate::typical_cores`). When a job's newest run was
+    /// held, its next booking is at least one core more than it was told:
+    /// a job told N cores that honours it cannot use more, so without this
+    /// its booking could only hold or fall, and one run slowed by load from
+    /// outside the queue would lower it for good. Starting value 90: the
+    /// peak is the most used over one sampling interval, so a job saturating
+    /// its cores reads a little under them, while one peaking well under
+    /// what it was given was not short of cores. Erring low books one core
+    /// more than needed for one run.
+    pub cpu_capped_pct: f64,
 
     /// Under the live rule, the line measured CPU use must be under for a
     /// job to start, in percent of the machine's cores. Starting value 80:
@@ -260,6 +274,7 @@ impl Default for Settings {
             fast_lane_mem: ByteSize(1 << 30),
             priority: vec![],
             cpu_rule: CpuRule::Reserve,
+            cpu_capped_pct: 90.0,
             cpu_line_pct: 80.0,
             cpu_settle_secs: 10,
             cpu_window_ms: 250,

@@ -2,26 +2,12 @@
 
 Open work on pace. Design and reasons: `docs/design/README.md`.
 
-## Reserve CPU bookings can only hold or fall
-
-Under the reserve rule (decision 16) a job is told its booking through
-`PACE_CORES` and the tool variables, so a tool that honours them cannot use
-more; its mean cores stay at or below the booking and `ceil(mean)` can only
-hold or fall. One contended run lowers it until that run ages out of
-`history_runs`. Two fixes were tried and backed out (88a6cc8 under-booked
-tools that ignore the variables; 3ff2505 over-booked, about
-`ceil(N/0.8)+1`; both reverted in 48af770). Candidates: a floor from the
-newest capped run only; count a run as capped only when used ≥ told − 1;
-estimate from `peak_cores`. Settle before the replay: it changes how
-reserve compares with live.
-
 ## Run the CPU replay on the desktop and set the `cpu_rule` default
 
 Decision 16. Harness and instructions: `examples/replay.rs` (refuses
 without `--confirm` and a matching `--host`). The batch is exported from
 pace's own history of real runs, so it needs real usage first, and is
-agreed with Harry before it runs. Desktop only, never the laptop. Blocked
-on the item above.
+agreed with Harry before it runs. Desktop only, never the laptop.
 
 ## Public throughput benchmark for the README
 
@@ -35,8 +21,7 @@ baseline over a cgroup cap, accepting that it may take the desktop down),
 pace, and one at a time. Count wall-clock time, kills and failures that
 pass when re-run alone. Desktop only. This differs from the replay
 (`examples/replay.rs`), which never runs unrestricted and uses private
-history; it can reuse the replay's runner. Likely blocked on the reserve
-item below, since it changes how pace books CPU.
+history; it can reuse the replay's runner.
 
 ## Live check of the plugin's binary fetch
 

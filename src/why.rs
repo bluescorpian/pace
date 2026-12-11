@@ -328,8 +328,8 @@ struct MemJson {
 /// The document's `cores`.
 #[derive(Serialize)]
 struct CoresJson {
-    /// The mean of the cores its recent runs used on average; null if
-    /// never seen.
+    /// The mean of the cores its recent runs used on average, or `probe`
+    /// when that is more; null if never seen.
     typical: Option<f64>,
     /// How many runs the mean is of; null if never seen.
     runs: Option<usize>,
@@ -338,6 +338,10 @@ struct CoresJson {
     /// The cores it would book under the reserve rule; null under the
     /// others, or when the cores are unknown.
     books: Option<u32>,
+    /// One more than the cores its newest run was told, when that run used
+    /// nearly all of them (`cpu_capped_pct`) and this is above the mean,
+    /// which `typical` then is; else null.
+    probe: Option<u32>,
 }
 
 /// The document's `runtime_limit` (decision 24).
@@ -632,6 +636,7 @@ impl<'a> WhyJson<'a> {
                 runs: plan.cores.map(|c| c.runs),
                 tier: plan.cores.map(|c| json::tier(c.tier)),
                 books: reserve.then(|| cpu::booking(plan.cores.map(|c| c.cores), reading.cores)),
+                probe: plan.cores.and_then(|c| c.probe),
             },
             runtime_limit: LimitJson {
                 ms: plan.limit.after.map(ms),
