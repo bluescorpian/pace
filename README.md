@@ -142,8 +142,6 @@ anything you could not do.
   JSON output, repo shims, settings, two accounts, troubleshooting.
 - [How it decides](docs/how-it-decides.md), with the numbers.
 - The [Claude Code](claude-code/README.md) and [Amp](docs/amp.md) plugins.
-- [The design](docs/design/README.md): why each choice went the way it
-  did, and what was rejected.
 
 ## Licence
 

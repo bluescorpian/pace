@@ -25,7 +25,7 @@ export type Pattern = readonly string[]
  * the command classes in docs/design/research/session-workload.md. Gate
  * scripts (`pnpm gate`, `pnpm check`, `gate.mjs`) are left out on purpose: a
  * gate that sequences steps would hold its worst step's memory for its whole
- * run, and project-a's gate still runs its own queue (both in decision 4).
+ * run, and some gate scripts still run their own queue (both in decision 4).
  * Watchers and dev servers never belong here (docs/design/README.md, Non-goals).
  */
 export const DEFAULT_PATTERNS: readonly Pattern[] = [

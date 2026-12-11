@@ -1,8 +1,7 @@
 # pace for Claude Code
 
 A Claude Code mod that runs heavy Bash commands (test runs, typechecks,
-lints, builds) under pace, the machine-wide scheduler (design: `docs/design/` in this
-repository), so that the agents and subagents of every session on the
+lints, builds) under pace, the machine-wide scheduler, so that the agents and subagents of every session on the
 machine queue for memory instead of starting all at once.
 
 ## What it does
@@ -51,8 +50,7 @@ the session and takes a few seconds; until it ends, heavy commands run as
 typed. If it fails (offline, or no release for the version or platform)
 the transcript says why once, commands keep running as typed, and a
 network failure is tried once more at the next heavy command. A `binary`
-option that is not pace is never replaced by a fetch. Decision 33 in
-`docs/design/` has the reasons.
+option that is not pace is never replaced by a fetch.
 
 The fetched binary is not on your shell's `PATH`: for `pace status` and
 the other subcommands in a terminal, use the path the transcript gave, or

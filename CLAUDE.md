@@ -3,6 +3,8 @@
 A machine-wide scheduler for heavy developer commands, one Rust binary.
 Design and its reasons, by decision number (code cites "decision N"):
 `docs/design/README.md`; the evidence it cites is in `docs/design/research/`.
+`docs/design/` is git-ignored (it names private work); its tracked copy is
+in the private `bluescorpian/pace-archive` repository.
 
 ## Done gate
 

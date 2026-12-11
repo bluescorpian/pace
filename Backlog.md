@@ -104,8 +104,7 @@ make adoption easier:
 ## Laptop trial
 
 The week-long trial (`docs/design/README.md`, Destination) needs work
-outside this repo: dotfiles installs the binary and the mod;
-project-b's `check.mjs` and project-c's `verify` shim their heavy
-steps (`pace init`); project-a's `gate.mjs` drops its own queue and shims
-its steps, and until then its gates stay out of the mod's patterns (they
-are by default).
+outside this repo: dotfiles installs the binary and the mod; the work
+repositories shim their gates' heavy steps (`pace init`), and one whose
+gate runs its own queue drops it first (until then its gates stay out of
+the mod's patterns, as they are by default).

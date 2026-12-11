@@ -161,8 +161,8 @@ pub struct Settings {
     /// head of the order whatever its class or length, and another job starts
     /// only if it cannot delay it (decision 22), so that a large job cannot
     /// be passed by smaller ones for ever. 0 turns the limit off. Starting
-    /// value 1800: twice the median wait project-a's first-in-first-out
-    /// queue recorded (docs/design/research/session-workload.md).
+    /// value 1800: twice the median wait an earlier per-repository
+    /// first-in-first-out gate queue recorded (docs/design/research/session-workload.md).
     pub starvation_secs: u64,
 
     /// A job whose recorded runs in its directory or repository show it this
