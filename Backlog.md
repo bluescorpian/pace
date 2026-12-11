@@ -114,3 +114,7 @@ outside this repo: dotfiles installs the binary and the mod; the work
 repositories shim their gates' heavy steps (`pace init`), and one whose
 gate runs its own queue drops it first (until then its gates stay out of
 the mod's patterns, as they are by default).
+
+## macOS signing and notarisation
+
+Optional. Release binaries for macOS are unsigned.
