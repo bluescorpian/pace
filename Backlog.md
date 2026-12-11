@@ -23,6 +23,21 @@ pace's own history of real runs, so it needs real usage first, and is
 agreed with Harry before it runs. Desktop only, never the laptop. Blocked
 on the item above.
 
+## Public throughput benchmark for the README
+
+The README makes no speed claim until this has numbers. Harry wants it to
+show that pace gets more work done in the same time than not using it.
+Decided: a fixed batch of test, typecheck and build commands from
+open-source repositories pinned to commits, so the results and commands
+can be published and anyone can re-run them. Modes: unrestricted (every
+command started at once, no pace, no memory cap: Harry chose the honest
+baseline over a cgroup cap, accepting that it may take the desktop down),
+pace, and one at a time. Count wall-clock time, kills and failures that
+pass when re-run alone. Desktop only. This differs from the replay
+(`examples/replay.rs`), which never runs unrestricted and uses private
+history; it can reuse the replay's runner. Likely blocked on the reserve
+item below, since it changes how pace books CPU.
+
 ## Live check of the plugin's binary fetch
 
 The binary fetch (decision 33), once a public release exists: a session

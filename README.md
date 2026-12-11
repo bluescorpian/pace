@@ -1,11 +1,12 @@
 # pace
 
-A machine-wide queue for the heavy commands your coding agents run: test
-suites, typechecks, builds, lints. Ten agents across five worktrees each
-start `pnpm test` at once, and the machine swaps until something is
-OOM-killed. pace starts each command once there is memory and CPU for it,
-and queues the rest by priority. One Rust binary, no daemon, Linux,
-macOS and Windows.
+pace is a machine-wide queue for the heavy commands coding agents run:
+tests, typechecks, builds and lints.
+
+I built it because agents launch more of this work at once than a machine
+can take. Memory runs out, the machine swaps, everything on it slows down,
+and sooner or later something gets OOM-killed. pace starts each command
+when there's memory and CPU free for it and queues the rest.
 
 ```sh
 pace pnpm test
@@ -13,102 +14,112 @@ pace --mem 6G cargo build --release
 pace status
 ```
 
-A person at one terminal rarely needs this; they run one thing at a time.
-It is for setups where agents, subagents and parallel sessions run the
-commands.
+It's a single Rust binary with no daemon, and it runs on Linux, macOS and
+Windows. If you only ever run one thing at a time in one terminal, you
+probably don't need it.
 
 ## What it does to your commands
 
-- Exit status, stdin, stdout and stderr pass through untouched. pace adds
-  only `pace:` lines on stderr.
-- A queued command starts by itself once there is room. Its `pace:` line
-  tells the agent so, and not to run the command again.
-- It runs at lowered CPU priority, with `PACE_CORES` and a few tools' own
-  parallelism variables (`CARGO_BUILD_JOBS`, `GOMAXPROCS` and others) set
-  to the cores it may use, unless you set them yourself.
-- A command that runs far past its usual time is stopped with exit status
-  124: past 5 times its longest recorded success (at least 10 minutes),
-  or after 3 hours for a command with no recorded success. Set your own
-  limit with `--timeout 2h` or `PACE_TIMEOUT`, or none with `--timeout 0`.
-- It fails open: if pace cannot schedule (say its state directory is not
-  writable), the command runs anyway, with a `pace: warning:` line.
-- A `pace` inside a command already running under pace runs at once, in
-  the outer job's place.
+Very little, on purpose.
 
-`PACE=0` turns everything off: pace, its plugins and its repo shims (a few
-lines checked into a repository that run a step under pace when it is
-installed) all run commands as typed.
+- Exit codes, stdin, stdout and stderr pass through untouched. The only
+  thing pace adds is the odd `pace:` line on stderr.
+- If a command has to wait, it starts by itself once there's room, and
+  the `pace:` line tells the agent not to run it again.
+- Commands run at lower CPU priority. pace sets `PACE_CORES`, and
+  parallelism variables like `CARGO_BUILD_JOBS` and `GOMAXPROCS`, to the
+  number of cores the job gets, unless you've set them yourself.
+- A command that runs far longer than usual is killed with exit code 124.
+  "Far longer" means 5 times its slowest successful run (10 minutes at
+  least), or 3 hours if it has never succeeded. Change the limit with
+  `--timeout 2h` or `PACE_TIMEOUT`, or turn it off with `--timeout 0`.
+- If pace can't schedule a command, for example because its state
+  directory isn't writable, it prints a warning and runs the command
+  anyway.
+- Nested calls don't queue twice. A `pace` inside something already
+  running under pace starts straight away.
+
+Set `PACE=0` to switch everything off. pace, its plugins and its repo
+shims will then run commands exactly as typed.
 
 ## How it works
 
-No daemon: every pace process coordinates with the others under a lock on
-one per-user state directory, starting its command once the memory and
-cores it needs are free, else waiting by priority, then shortest first.
-What a command needs is learned from its own past runs, so there is
-nothing to configure per project
-([the rules and numbers](docs/how-it-decides.md)).
+There's no daemon. Each pace process takes a lock on a shared per-user
+state directory and checks whether the memory and cores its command needs
+are free. If they aren't, it waits, ordered by priority and then shortest
+job first. pace learns what a command needs from its previous runs, so
+there's nothing to configure per project.
+[How it decides](docs/how-it-decides.md) has the rules and the numbers.
 
 ## Install
 
-pace reaches your agent's commands through its harness: the program the
-agent runs in, such as Claude Code, Codex or Amp.
+pace reaches your agent's commands through its harness (Claude Code,
+Codex, Amp and so on), so how you install it depends on which one you
+use.
 
-**Claude Code**: install the plugin. It fetches the pace binary itself the
-first time it needs one.
+### Claude Code
 
 ```
 /plugin install pace --marketplace bluescorpian/pace
 ```
 
-Claude Code still decides which Bash calls run (your permission rules,
-your answer to its prompt, or auto mode); pace never approves anything.
-Once a call is approved, the plugin runs it under pace if it is a single
-heavy command such as `pnpm test`; compound lines run as typed. One
-difference from an unwrapped call: its output shows only when it ends, or
-live in the task's output file once backgrounded
-([what it wraps, options, limits](claude-code/README.md)).
+The plugin downloads the pace binary the first time it needs it. Claude
+Code still decides which Bash calls run, through your permission rules,
+your answer to a prompt, or auto mode. pace never approves anything. Once
+a call is approved, the plugin runs it under pace if it's a single heavy
+command like `pnpm test`. Compound lines run as typed.
 
-**Every other harness**, or to have `pace` in your own terminal: install
-the binary, then run `pace setup`.
+One thing you'll notice: a wrapped command's output appears when it
+finishes rather than as it runs (or in the task's output file, if it's
+backgrounded). The [plugin README](claude-code/README.md) covers what
+gets wrapped and the options.
+
+### Everything else
+
+Install the binary, then run `pace setup`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/bluescorpian/pace/main/install.sh | sh
 pace setup
 ```
 
-On Windows, in PowerShell, the first line is `irm
-https://raw.githubusercontent.com/bluescorpian/pace/main/install.ps1 | iex`.
-Manual downloads, Nix and Cargo: [docs/install.md](docs/install.md). In
-scripts and CI, write `pace COMMAND`, or check in a [repo
-shim](docs/usage.md#repo-shims).
+On Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/bluescorpian/pace/main/install.ps1 | iex
+pace setup
+```
+
+Manual downloads, Nix and Cargo are in [docs/install.md](docs/install.md).
+In scripts and CI, write `pace COMMAND`, or check in a
+[repo shim](docs/usage.md#repo-shims).
+
+The installer downloads the release for your platform from GitHub, checks
+it against its `.sha256` and copies the binary into place. It doesn't
+touch your shell startup files. The Claude Code plugin fetches and checks
+the same release. pace itself makes no network calls, apart from
+`pace setup` running `claude plugin install`.
 
 ### What `pace setup` changes
 
-It edits your agents' global instruction files, in a marked block, and
-for Claude Code installs a plugin that rewrites heavy commands after
-Claude Code approves them. It finds harnesses by their config
-directories, prints what it did for each, and creates pace's state
-directory.
+`pace setup` finds the agent harnesses you have installed and tells each
+one to run heavy commands under pace:
 
 - **Claude Code**: installs the plugin.
-- **Codex, Gemini CLI, Copilot CLI, Junie, OpenCode, Amp**: keeps
-  [pace's rule](src/setup/rule.md) ("run heavy commands under pace") in a
-  marked block in the global instructions file, such as
-  `~/.codex/AGENTS.md`, leaving the rest of the file alone; for OpenCode,
-  only if its `AGENTS.md` already exists. Amp also gets pace's
-  [plugin](docs/amp.md), off until you turn it on.
+- **Codex, Gemini CLI, Copilot CLI, Junie, OpenCode, Amp**: adds
+  [a short rule](src/setup/rule.md) to the global instructions file
+  (`~/.codex/AGENTS.md`, for example) inside a marked block, and leaves
+  the rest of the file alone. OpenCode's file is only edited if it already
+  exists. Amp also gets the [pace plugin](docs/amp.md), which stays off
+  until you turn it on.
 - **Kiro, Roo Code**: writes the rule to `pace.md` in the rules directory.
-- **Cursor**: says to paste the rule (`pace setup --print`) into settings.
+- **Cursor**: prints the rule for you to paste into settings
+  (`pace setup --print`).
 
-`pace setup --dry-run` names every file and changes nothing; `pace setup
---remove` undoes it. Each file, per harness:
-[docs/install.md](docs/install.md#wiring-your-agents-pace-setup).
-
-The installer downloads this machine's release archive from GitHub,
-checks it against its `.sha256` (an integrity check), copies the one
-binary into place and edits no shell startup file. The Claude Code plugin
-fetches the same archive and checks it the same way. pace itself makes no
-network calls; `pace setup` runs `claude plugin install`, which does.
+`pace setup --dry-run` lists the files it would touch without changing
+anything, and `pace setup --remove` undoes it.
+[docs/install.md](docs/install.md#wiring-your-agents-pace-setup) lists
+every file per harness.
 
 <details>
 <summary>Or have your coding agent do it</summary>
@@ -125,21 +136,23 @@ anything you could not do.
 
 ## Uninstall
 
-1. Claude Code: `/plugin uninstall pace` (this also deletes a binary the
-   plugin fetched). Elsewhere: `pace setup --remove`.
+1. In Claude Code, run `/plugin uninstall pace`, which also deletes a
+   binary the plugin downloaded. Everywhere else, run
+   `pace setup --remove`.
 2. Delete the binary: `~/.local/bin/pace`, or
    `%LOCALAPPDATA%\Programs\pace` on Windows.
-3. Delete the state directory: `PACE_DIR` if set, else
+3. Delete the state directory. That's `PACE_DIR` if you set it, otherwise
    `~/.local/state/pace` on Linux (or `$XDG_STATE_HOME/pace`),
-   `~/Library/Application Support/pace` on macOS, `%LOCALAPPDATA%\pace`
+   `~/Library/Application Support/pace` on macOS, or `%LOCALAPPDATA%\pace`
    on Windows.
 
 ## More
 
-- [Install](docs/install.md): every route, each file `pace setup` touches,
-  the Agent Skill.
+- [Install](docs/install.md): every install route, each file `pace setup`
+  touches, and the Agent Skill.
 - [Usage](docs/usage.md): what to wrap, `--mem`, `--timeout`, priorities,
-  JSON output, repo shims, settings, two accounts, troubleshooting.
+  JSON output, repo shims, settings, sharing between two accounts, and
+  troubleshooting.
 - [How it decides](docs/how-it-decides.md), with the numbers.
 - The [Claude Code](claude-code/README.md) and [Amp](docs/amp.md) plugins.
 
