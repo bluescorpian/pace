@@ -17,16 +17,18 @@ The batch, its setup and how to run it are in `bench/README.md`; the
 unrestricted baseline has no memory cap because Harry chose the honest
 baseline over a cgroup cap, accepting that it may take the desktop down.
 
-The 34-job batch (desktop, 12 cores, 31 GB) supports the claim: serial
-24m31s; reserve 21m47s (89%) and live 20m46s (85%), neither with a
-failure; unrestricted 25m45s (105%) with 7 false failures (every vue unit
-run hit vitest's 5 s test timeout, and one `go test`), no kills in any
-mode. Results on the desktop in `~/pace-bench/results/run-4`. The gain is
-from CPU oversubscription (load average near 384), not memory: the
-unrestricted mode peaked near 19 GB used and never swapped, because the
-jobs' peaks do not coincide. A batch that reaches swap is still untested.
-Left: a second run for the spread (`run-5`), then the README section,
-saying which machine and that memory was not exhausted.
+The 34-job batch (desktop, 12 cores, 31 GB), two runs, supports the
+claim. Serial 24m31s and 24m50s. Reserve 89% and 93% of serial, no
+failures. Live 85% and 87%, one false failure in the second run.
+Unrestricted 105% and 102%, with 7 and 6 false failures (vitest's 5 s
+test timeout on every vue unit run, and a `go test`). No kills in any
+mode. Results on the desktop in `~/pace-bench/results/run-4` and `run-5`.
+The gain is from CPU oversubscription (load average near 384), not
+memory: unrestricted peaked near 19 GB used and never swapped, because
+the jobs' peaks do not coincide. A batch that reaches swap is untested.
+Left: the README section (drafted with Harry), and whether these runs
+settle the `cpu_rule` default (decision 16: live is faster, reserve had
+no failures).
 
 ## Live check of the plugin's binary fetch
 
