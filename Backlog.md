@@ -2,33 +2,21 @@
 
 Open work on pace. Design and reasons: `docs/design/README.md`.
 
-## Run the CPU replay on the desktop and set the `cpu_rule` default
+## Benchmark a batch that exhausts memory
 
-Decision 16. Harness and instructions: `examples/replay.rs` (refuses
-without `--confirm` and a matching `--host`). The batch is exported from
-pace's own history of real runs, so it needs real usage first, and is
-agreed with Harry before it runs. Desktop only, never the laptop.
-
-## Public throughput benchmark for the README
-
-The README makes no speed claim until this has numbers. Harry wants it to
-show that pace gets more work done in the same time than not using it.
-The batch, its setup and how to run it are in `bench/README.md`; the
-unrestricted baseline has no memory cap because Harry chose the honest
-baseline over a cgroup cap, accepting that it may take the desktop down.
-
-The 34-job batch (desktop, 12 cores, 31 GB), two runs, supports the
-claim. Serial 24m31s and 24m50s. Reserve 89% and 93% of serial, no
-failures. Live 85% and 87%, one false failure in the second run.
-Unrestricted 105% and 102%, with 7 and 6 false failures (vitest's 5 s
-test timeout on every vue unit run, and a `go test`). No kills in any
-mode. Results on the desktop in `~/pace-bench/results/run-4` and `run-5`.
-The gain is from CPU oversubscription (load average near 384), not
-memory: unrestricted peaked near 19 GB used and never swapped, because
-the jobs' peaks do not coincide. A batch that reaches swap is untested.
-Left: the README section (drafted with Harry), and whether these runs
-settle the `cpu_rule` default (decision 16: live is faster, reserve had
-no failures).
+The README's "Does it help?" numbers (`bench/`, two runs on the desktop,
+results in `~/pace-bench/results/run-4` and `run-5`) show pace beating
+CPU contention only: started all at once, the 34-job batch peaked near
+19 GB of 31 GB and never swapped, because the jobs' peaks do not coincide
+(summing one-at-a-time peaks gave 46 GB). Memory exhaustion, the stronger
+case for pace and the one Harry asked to see, is unmeasured. Size the
+batch by what is resident together: jobs that hold memory for minutes
+(long test suites, large typechecks, typst builds, about 20 GB of disk
+each). Probe that the unrestricted mode reaches swap before the full
+runs; two runs of all four modes, desktop only. The same runs settled
+the `cpu_rule` default: `reserve` stays (no failures in either run; live
+was about 5% faster with one false failure), so decision 16's replay of
+private history is no longer needed for it.
 
 ## Live check of the plugin's binary fetch
 
