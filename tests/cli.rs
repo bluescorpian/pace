@@ -2024,3 +2024,170 @@ fn setup_installs_updates_and_removes_pace_amp_plugin_and_leaves_a_foreign_one()
     assert_eq!(read(&elsewhere.join("index.ts")), INDEX);
     assert_eq!(read(&elsewhere.join("line.ts")), LINE);
 }
+
+// The global lock held by a peer (decision: `lock_give_up_secs`).
+
+/// Releases holder job `tag` and kills `child` when dropped, so a failed
+/// assertion leaves no process waiting behind it.
+struct Reaped<'a> {
+    work: &'a Path,
+    tag: &'static str,
+    child: Option<Child>,
+}
+
+impl Reaped<'_> {
+    fn take(&mut self) -> Child {
+        self.child.take().unwrap()
+    }
+}
+
+impl Drop for Reaped<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::write(self.work.join(format!("{}.release", self.tag)), "");
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// A 4G holder `a` and a 4G job queued behind it that touches `b.ran`.
+fn holder_and_waiter<'a>(dir: &Path, work: &'a Path) -> (Reaped<'a>, Reaped<'a>) {
+    let holder = Reaped {
+        work,
+        tag: "a",
+        child: Some(held(dir, work, "a", "4G")),
+    };
+    let waiter = Reaped {
+        work,
+        tag: "b",
+        child: Some(
+            pace(dir, "6G/16G")
+                .current_dir(work)
+                .args(["--mem", "4G"])
+                .args(shell(&touch("b.ran")))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        ),
+    };
+    wait_for("second job to queue", || jobs(dir) == 2);
+    (holder, waiter)
+}
+
+#[test]
+fn a_queued_job_outwaits_a_held_lock_and_stays_queued() {
+    let dir = state("lock-outwait");
+    config(&dir, "lock_timeout_secs = 1\nlock_give_up_secs = 60\n");
+    let work = scratch("lock-outwait-work");
+    let (mut holder, mut waiter) = holder_and_waiter(&dir, &work);
+
+    let store = pace::store::Store::open(&dir).unwrap();
+    let locked = store.lock(Duration::from_secs(5)).unwrap();
+    // Well past lock_timeout_secs.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(!work.join("b.ran").exists(), "queued job ran unqueued");
+    drop(locked);
+
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(!work.join("b.ran").exists(), "ran alongside the holder");
+    release(&work, "a");
+    assert!(finish(holder.take()).status.success());
+    let out = finish(waiter.take());
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(work.join("b.ran").exists());
+    assert!(!stderr.contains("unqueued"), "{stderr}");
+    assert!(stderr.contains("starting"), "{stderr}");
+}
+
+#[test]
+fn a_queued_job_runs_unqueued_once_the_lock_stays_out_of_reach_past_give_up() {
+    let dir = state("lock-give-up");
+    config(&dir, "lock_timeout_secs = 1\nlock_give_up_secs = 2\n");
+    let work = scratch("lock-give-up-work");
+    let (_holder, mut waiter) = holder_and_waiter(&dir, &work);
+
+    let store = pace::store::Store::open(&dir).unwrap();
+    let locked = store.lock(Duration::from_secs(5)).unwrap();
+    wait_for("the waiter to give up and run", || {
+        work.join("b.ran").exists()
+    });
+    drop(locked);
+    let out = finish(waiter.take());
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("scheduling failed") && stderr.contains("running the command unqueued"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_job_not_yet_queued_runs_unqueued_after_the_lock_timeout() {
+    let dir = state("lock-join");
+    config(&dir, "lock_timeout_secs = 1\nlock_give_up_secs = 60\n");
+    let work = scratch("lock-join-work");
+    let store = pace::store::Store::open(&dir).unwrap();
+    let locked = store.lock(Duration::from_secs(5)).unwrap();
+    let began = Instant::now();
+    let out = run(pace(&dir, "6G/16G")
+        .current_dir(&work)
+        .args(shell(&touch("ran"))));
+    assert!(
+        began.elapsed() < Duration::from_secs(10),
+        "waited for give-up"
+    );
+    drop(locked);
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(work.join("ran").exists());
+    assert!(stderr.contains("running the command unqueued"), "{stderr}");
+}
+
+#[test]
+fn a_waiter_refreshes_its_heartbeat_every_refresh_secs_not_every_poll() {
+    use pace::record::State;
+    use pace::settings::Settings;
+    use pace::store::Store;
+
+    let dir = state("heartbeat");
+    config(&dir, "refresh_secs = 1\nstale_after_secs = 3\n");
+    let work = scratch("heartbeat-work");
+    let (_holder, _waiter) = holder_and_waiter(&dir, &work);
+    let store = Store::open(&dir).unwrap();
+    let settings = Settings::default();
+    let waiter_beat = || {
+        let locked = store.lock(Duration::from_secs(5)).unwrap();
+        locked
+            .entries(&settings)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.record.state == State::Waiting)
+            .expect("the waiter is still queued")
+            .record
+            .refreshed_ms
+    };
+    // Sample many 50 ms polls: the heartbeat moves about once a second.
+    let mut beats = vec![waiter_beat()];
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(4500) {
+        std::thread::sleep(Duration::from_millis(100));
+        let beat = waiter_beat();
+        if beat != *beats.last().unwrap() {
+            beats.push(beat);
+        }
+    }
+    // Moved, so a live waiter is never older than stale_after_secs...
+    assert!(beats.len() >= 3, "heartbeat stalled: {beats:?}");
+    // ...but not on every poll.
+    assert!(beats.len() <= 7, "heartbeat on every poll: {beats:?}");
+    for pair in beats.windows(2) {
+        assert!(pair[1] - pair[0] >= 900, "refreshed too soon: {beats:?}");
+    }
+    // Past stale_after_secs, peers still count it as waiting.
+    let listing = text(&run(pace(&dir, "6G/16G").arg("status")).stdout);
+    assert!(listing.contains("waiting"), "{listing}");
+}
