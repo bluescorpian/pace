@@ -15,12 +15,13 @@ working in parallel would have it, and every worktree gets the same
 commands: six copies of vue and of the GitHub CLI and two of typst, 34
 commands across 14 worktrees.
 
-The copies are sized so that started all at once the commands need more
-memory than the machine has. Their peaks, measured one at a time, add up
-to about 46 GB: about 4 GB a vue copy, 1 GB a GitHub CLI copy and 7 GB a
-typst copy. On a 32 GB machine, starting everything at once has to swap,
-which is the case pace is for. typst has only two copies because each
-copy's build output takes about 20 GB of disk.
+The copies were sized for memory: their peaks, measured one at a time,
+add up to about 46 GB (about 4 GB a vue copy, 1 GB a GitHub CLI copy and
+7 GB a typst copy). Started all at once on a 12-core, 32 GB machine,
+though, the peaks do not coincide: memory topped out near 19 GB and never
+reached swap, while the load average passed 380. So this batch measures
+CPU oversubscription, not memory exhaustion. typst has only two copies
+because each copy's build output takes about 20 GB of disk.
 
 | Repository | Commit | Commands per worktree |
 |---|---|---|
