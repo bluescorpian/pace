@@ -1,0 +1,21 @@
+# The jobs each worktree copy of gh gets. bench/setup writes them once
+# per copy into ROOT/batch.toml, @ROOT@ replaced by ROOT and @N@ by the
+# copy's number; lines starting with # are left out. `reset` runs before
+# every mode, untimed, so each mode starts cold.
+
+# GitHub CLI (Go): every package's tests and vet, compiled from clean. Its
+# prompter tests drive a terminal emulator and time out under TERM=dumb,
+# which a non-interactive shell often sets. Each copy gets a Go build
+# cache of its own, since Go's is otherwise shared by every checkout of
+# the user; GOPROXY=off keeps it offline once setup has fetched modules.
+[[job]]
+cwd = "@ROOT@/gh-@N@"
+command = ["go", "test", "./..."]
+reset = ["go", "clean", "-cache"]
+env = { GOCACHE = "@ROOT@/cache/gh-@N@", GOTOOLCHAIN = "local", GOPROXY = "off", TERM = "xterm-256color" }
+
+[[job]]
+cwd = "@ROOT@/gh-@N@"
+command = ["go", "vet", "./..."]
+reset = ["go", "clean", "-cache"]
+env = { GOCACHE = "@ROOT@/cache/gh-@N@", GOTOOLCHAIN = "local", GOPROXY = "off", TERM = "xterm-256color" }

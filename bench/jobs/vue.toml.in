@@ -1,0 +1,20 @@
+# The jobs each worktree copy of vue gets. bench/setup writes them once
+# per copy into ROOT/batch.toml, @ROOT@ replaced by ROOT and @N@ by the
+# copy's number; lines starting with # are left out. `reset` runs before
+# every mode, untimed, so each mode starts cold.
+
+# Vue (TypeScript): typecheck, unit tests (vitest), and the build.
+[[job]]
+cwd = "@ROOT@/vue-@N@"
+command = ["pnpm", "check"]
+reset = ["sh", "-c", "rm -rf temp packages/*/dist node_modules/.vite"]
+
+[[job]]
+cwd = "@ROOT@/vue-@N@"
+command = ["pnpm", "test-unit", "--run"]
+reset = ["sh", "-c", "rm -rf temp packages/*/dist node_modules/.vite"]
+
+[[job]]
+cwd = "@ROOT@/vue-@N@"
+command = ["pnpm", "build"]
+reset = ["sh", "-c", "rm -rf temp packages/*/dist node_modules/.vite"]

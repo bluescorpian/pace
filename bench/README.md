@@ -12,8 +12,15 @@ anyone can run it and check the numbers. No results are published yet.
 
 Each repository is checked out into several git worktrees, as agents
 working in parallel would have it, and every worktree gets the same
-commands. With the default of two copies that is 14 commands across 6
-worktrees.
+commands: six copies of vue and of the GitHub CLI and two of typst, 34
+commands across 14 worktrees.
+
+The copies are sized so that started all at once the commands need more
+memory than the machine has. Their peaks, measured one at a time, add up
+to about 46 GB: about 4 GB a vue copy, 1 GB a GitHub CLI copy and 7 GB a
+typst copy. On a 32 GB machine, starting everything at once has to swap,
+which is the case pace is for. typst has only two copies because each
+copy's build output takes about 20 GB of disk.
 
 | Repository | Commit | Commands per worktree |
 |---|---|---|
@@ -28,13 +35,14 @@ commands; typst gives a large Rust workspace whose cold test build takes
 minutes and several gigabytes; the GitHub CLI gives a Go build and test
 run of a few hundred packages.
 
-The commands are in [`batch.toml.in`](batch.toml.in), the repositories
-and commits in [`setup`](setup).
+The commands are in [`jobs/`](jobs), the repositories, commits and
+numbers of copies in [`setup`](setup).
 
 ## Running it
 
-You need Linux with Nix (flakes on), about 45 GB of free disk for two
-copies (each typst copy's build takes about 20 GB), and a machine you can
+You need Linux with Nix (flakes on), about 50 GB of free disk (each
+typst copy's build takes about 20 GB, the others under 400 MB), and a
+machine you can
 afford to lose for a while: the `unrestricted` mode may run it out of
 memory. Run it from a checkout of this repository.
 
@@ -42,11 +50,11 @@ memory. Run it from a checkout of this repository.
    uses the network:
 
    ```sh
-   nix develop .#bench -c bench/setup ~/pace-bench 2
+   nix develop .#bench -c bench/setup ~/pace-bench
    ```
 
-   The second argument is the number of worktree copies of each
-   repository.
+   `COPIES_vue=`, `COPIES_typst=` and `COPIES_gh=` change a repository's
+   number of copies, for a machine with more or less memory.
 
 2. Build pace and the harness from the same checkout:
 

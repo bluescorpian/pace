@@ -1,27 +1,20 @@
 #!/bin/sh
 # Sets up the public benchmark (bench/README.md): checks out each
-# repository below at its pinned commit into COPIES git worktrees under
-# ROOT, as agents working in several worktrees would have them, installs
-# each copy's dependencies (the only step that needs the network), and
-# writes ROOT/batch.toml from bench/batch.toml.in. Run it in the bench
-# dev shell, which holds the toolchains:
+# repository below at its pinned commit into its number of git worktrees
+# under ROOT, as agents working in several worktrees would have them,
+# installs each copy's dependencies (the only step that needs the
+# network), and writes ROOT/batch.toml from bench/jobs/<name>.toml.in.
+# Run it in the bench dev shell, which holds the toolchains:
 #
-#   nix develop .#bench -c bench/setup [ROOT] [COPIES]
+#   nix develop .#bench -c bench/setup [ROOT]
 #
-# ROOT defaults to ~/pace-bench and COPIES to 2. Running it again reuses
-# what is there and rewrites the batch.
+# ROOT defaults to ~/pace-bench. COPIES_<name> (COPIES_vue, COPIES_typst,
+# COPIES_gh) overrides a repository's number of copies. Running it again
+# reuses what is there and rewrites the batch.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=${1:-"$HOME/pace-bench"}
-copies=${2:-2}
-
-case $copies in
-'' | *[!0-9]* | 0)
-    echo "setup: COPIES must be a whole number above 0, not '$copies'" >&2
-    exit 2
-    ;;
-esac
 for tool in git node pnpm cargo go pkg-config; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "setup: $tool not found; run this in nix develop .#bench" >&2
@@ -31,11 +24,27 @@ done
 mkdir -p "$root"
 root=$(cd "$root" && pwd)
 
-# name, repository, commit. A commit changes the measured work: change it
-# only between published results, and say so beside them.
-repos='vue https://github.com/vuejs/core c38f697f17840716c2ce6cdaba26ed7853b1c1e3
-typst https://github.com/typst/typst 1af45c6794f447ea298468aaf4fe651997987d3d
-gh https://github.com/cli/cli 402901daf95f1035868ff9b3ca73ed4e5a9c9e5c'
+# name, repository, commit, copies. A commit or a number of copies
+# changes the measured work: change them only between published results,
+# and say so beside them. The copies are sized so that, started all at
+# once, the jobs' memory peaks add up well past a 32 GB machine's memory
+# (bench/README.md, The batch), within the disk one typst copy's 20 GB
+# of build output allows.
+repos='vue https://github.com/vuejs/core c38f697f17840716c2ce6cdaba26ed7853b1c1e3 6
+typst https://github.com/typst/typst 1af45c6794f447ea298468aaf4fe651997987d3d 2
+gh https://github.com/cli/cli 402901daf95f1035868ff9b3ca73ed4e5a9c9e5c 6'
+
+# The number of copies of repository $1: COPIES_$1 if set, else $2.
+copies_of() {
+    eval "n=\${COPIES_$1:-$2}"
+    case $n in
+    '' | *[!0-9]* | 0)
+        echo "setup: COPIES_$1 must be a whole number above 0, not '$n'" >&2
+        exit 2
+        ;;
+    esac
+    echo "$n"
+}
 
 # Installs one copy's dependencies, with the same environment its jobs
 # get in bench/batch.toml.in.
@@ -60,7 +69,8 @@ install() {
     esac
 }
 
-echo "$repos" | while read -r name url commit; do
+echo "$repos" | while read -r name url commit default; do
+    copies=$(copies_of "$name" "$default")
     src="$root/src/$name"
     if [ ! -d "$src" ]; then
         git init -q "$src"
@@ -86,15 +96,22 @@ echo "$repos" | while read -r name url commit; do
     done
 done
 
+# Copy 1 of every repository, then copy 2 of every repository that has
+# one, and so on: the order jobs arrive in when started all at once.
 batch="$root/batch.toml"
+most=$(echo "$repos" | while read -r name _ _ default; do copies_of "$name" "$default"; done | sort -n | tail -1)
 {
-    echo "# The public benchmark's batch: bench/batch.toml.in with $copies copies"
-    echo "# under $root, written by bench/setup."
+    echo "# The public benchmark's batch, from bench/jobs, under $root;"
+    echo "# written by bench/setup."
     n=1
-    while [ "$n" -le "$copies" ]; do
-        echo
-        echo "# Copy $n."
-        grep -v '^#' "$here/batch.toml.in" | sed -e "s|@ROOT@|$root|g" -e "s|@N@|$n|g"
+    while [ "$n" -le "$most" ]; do
+        echo "$repos" | while read -r name _ _ default; do
+            if [ "$n" -le "$(copies_of "$name" "$default")" ]; then
+                echo
+                echo "# $name, copy $n."
+                grep -v '^#' "$here/jobs/$name.toml.in" | sed -e "s|@ROOT@|$root|g" -e "s|@N@|$n|g"
+            fi
+        done
         n=$((n + 1))
     done
 } >"$batch"

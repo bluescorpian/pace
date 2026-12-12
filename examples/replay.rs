@@ -63,7 +63,9 @@
 //! `table.md`, `results.json` with every run, each pace mode's state
 //! directory and each command's output in `<mode>/logs/`. The table and
 //! results are rewritten after every mode, so a mode that takes the
-//! machine down leaves the ones before it on disk.
+//! machine down leaves the ones before it on disk; within a mode, each run
+//! is appended to `<mode>/outcomes.jsonl` as it ends, so one that kills
+//! the harness leaves the runs that finished before.
 //!
 //! On the desktop (`ssh desktop`), once Harry has agreed the batch and the
 //! machine is up, with the batch's repositories checked out and their
@@ -502,10 +504,12 @@ fn run(args: &[String]) -> Result<(), String> {
             .enumerate()
             .map(|(i, item)| (i, item, logs.join(format!("{i}.log"))))
             .collect();
+        let progress = out.join(mode).join("outcomes.jsonl");
         let ctx = ModeRun {
             pace: under,
             mode,
             together,
+            progress: Some(&progress),
         };
         let (mut results, mut stop) = ctx.run(&jobs, began)?;
         let wall = began.elapsed().as_secs_f64();
@@ -531,6 +535,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 pace: alone_under,
                 mode,
                 together: false,
+                progress: None,
             };
             for result in results.iter_mut().filter(|r| !r.passed()) {
                 eprintln!("replay: mode {mode}: re-running job {} alone", result.index);
@@ -841,6 +846,11 @@ struct ModeRun<'a> {
     mode: &'a str,
     /// Launch every job at once (a concurrent mode); else one at a time.
     together: bool,
+    /// Where each outcome is appended as its job ends, so that a mode whose
+    /// harness is killed (systemd-oomd kills the whole cgroup, harness
+    /// included, and unrestricted is the mode it is likeliest to) still
+    /// leaves the runs that finished before it.
+    progress: Option<&'a Path>,
 }
 
 impl ModeRun<'_> {
@@ -949,7 +959,7 @@ impl Pool<'_> {
                 Ok(Some(status)) => (status.code(), signal_of(status)),
                 _ => (None, None),
             };
-            self.done.push(Outcome {
+            let outcome = Outcome {
                 mode: run.mode.to_string(),
                 index: job.index,
                 cwd: job.item.cwd.clone(),
@@ -960,9 +970,33 @@ impl Pool<'_> {
                 signal,
                 pace_warnings: job.log.warnings,
                 passed_alone: None,
-            });
+            };
+            if let Some(path) = run.progress
+                && let Err(err) = append_line(path, &outcome)
+            {
+                eprintln!("replay: {err}");
+            }
+            self.done.push(outcome);
         }
     }
+}
+
+/// Appends `value` to `path` as one JSON line, creating it private.
+fn append_line(path: &Path, value: &impl Serialize) -> Result<(), String> {
+    use std::io::Write as _;
+    let mut line = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    line.push('\n');
+    let mut options = fs::OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(path)
+        .and_then(|mut file| file.write_all(line.as_bytes()))
+        .map_err(|e| format!("cannot append to {}: {e}", path.display()))
 }
 
 /// Reads a job's log as it grows, keeping pace's `pace: warning:` lines.
