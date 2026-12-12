@@ -51,6 +51,28 @@ job first. pace learns what a command needs from its previous runs, so
 there's nothing to configure per project.
 [How it decides](docs/how-it-decides.md) has the rules and the numbers.
 
+## Does it help?
+
+I benchmarked it on my desktop (12 cores, 32 GB) with 34 commands across
+14 worktrees of three open-source projects: vuejs/core, typst and the
+GitHub CLI. That's tests, typechecks, builds and lints, all started at
+once the way a handful of agents would. Each setup ran twice.
+
+| | Wall clock | Commands that failed only because of load |
+|---|---|---|
+| One at a time | 24m31s, 24m50s | none |
+| Everything at once, no pace | 105%, 102% | 7, 6 |
+| pace | 89%, 93% | none |
+
+Starting everything at once was slower than running one command at a
+time, and it broke six or seven commands per run with test timeouts that
+passed when re-run alone. pace finished the same batch sooner than
+either, with nothing failing.
+
+Memory never ran out in this batch, so this is pace handling CPU
+contention alone. The setup and how to run it yourself are in
+[bench/](bench/README.md).
+
 ## Install
 
 pace reaches your agent's commands through its harness (Claude Code,
