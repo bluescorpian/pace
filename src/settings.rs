@@ -43,17 +43,35 @@ pub struct Settings {
     /// suspended with Ctrl-Z) cannot hold the queue. Starting value 30.
     pub stale_after_secs: u64,
 
+    /// How often a waiting job refreshes its record (the heartbeat
+    /// `stale_after_secs` reads), in seconds; keep it well under
+    /// `stale_after_secs`. Every refresh is a write and a rename under the
+    /// global lock, and on a disk saturated by builds each can take seconds:
+    /// 34 waiters refreshing every poll kept the lock out of reach for 10 s
+    /// at a time (seen in the public benchmark, `bench/`). Starting value 10: a third of
+    /// `stale_after_secs`, so a live waiter missing a refresh or two is not
+    /// taken for stopped.
+    pub refresh_secs: u64,
+
     /// How often a waiting job repeats its "still queued" line on stderr, in
     /// seconds. Starting value 60: often enough that an agent polling a
     /// backgrounded command's output sees the job is alive, rare enough that
     /// a long wait stays readable.
     pub notice_interval_secs: u64,
 
-    /// How long to wait for the global lock before giving up and running the
-    /// command unqueued, in seconds. The lock is held only while deciding, so
-    /// a wait this long means a peer is stuck while holding it. Starting
-    /// value 10.
+    /// How long to wait for the global lock, in seconds, before a job not yet
+    /// in the queue gives up and runs its command unqueued. The lock is held
+    /// only while deciding, but a decision's writes can stall that long on a
+    /// disk saturated by builds, so a job already queued does not give up
+    /// here: it retries until `lock_give_up_secs`. Starting value 10.
     pub lock_timeout_secs: u64,
+
+    /// How long, in seconds, a job already in the queue goes on retrying the
+    /// global lock before it runs its command unqueued. A queued job that
+    /// gives up runs exactly when the machine is busiest, so this is far
+    /// longer than `lock_timeout_secs`; it exists for a peer that hangs
+    /// while holding the lock. Starting value 120.
+    pub lock_give_up_secs: u64,
 
     /// How long, in seconds, a job whose wrapper is gone goes on being
     /// counted while every check of its root process is inconclusive (the OS
@@ -252,8 +270,10 @@ impl Default for Settings {
             default_mem: ByteSize(4 << 30),
             poll_interval_ms: 1000,
             stale_after_secs: 30,
+            refresh_secs: 10,
             notice_interval_secs: 60,
             lock_timeout_secs: 10,
+            lock_give_up_secs: 120,
             unknown_root_grace_secs: 60,
             history_runs: 20,
             history_total_runs: 5000,
@@ -299,6 +319,14 @@ impl Settings {
 
     pub fn lock_timeout(&self) -> Duration {
         Duration::from_secs(self.lock_timeout_secs)
+    }
+
+    pub fn lock_give_up(&self) -> Duration {
+        Duration::from_secs(self.lock_give_up_secs)
+    }
+
+    pub fn refresh(&self) -> Duration {
+        Duration::from_secs(self.refresh_secs)
     }
 
     pub fn unknown_root_grace(&self) -> Duration {

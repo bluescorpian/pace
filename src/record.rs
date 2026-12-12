@@ -133,7 +133,7 @@ pub struct Record {
     /// When the job joined the queue, in milliseconds since the Unix epoch.
     pub arrived_ms: u64,
     /// When the job last rewrote its record, in milliseconds since the Unix
-    /// epoch. Waiters refresh every poll; see `stale_after_secs`.
+    /// epoch. Waiters refresh every `refresh_secs`; see `stale_after_secs`.
     pub refreshed_ms: u64,
     /// When the job was admitted, in milliseconds since the Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -601,10 +601,29 @@ impl Queue<'_> {
         // When the guards began holding this job while nothing else ran
         // (decision 12a).
         let mut lone_held_since: Option<u64> = None;
+        // Since when the global lock has stayed out of reach, if it has.
+        let mut locked_out_since: Option<Instant> = None;
         loop {
             // Outside the global lock: measuring CPU use can take a moment.
             let reading = cpu::read(self.settings, &mut meter);
-            let locked = self.lock()?;
+            // Already queued, so a lock that stays taken is waited out
+            // (`lock_give_up_secs`): giving up here would run the command
+            // unqueued when the machine is busiest.
+            let locked = match self.lock() {
+                Ok(locked) => {
+                    locked_out_since = None;
+                    locked
+                }
+                Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+                    let since = *locked_out_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= self.settings.lock_give_up() {
+                        return Err(Failed(err));
+                    }
+                    self.sleep()?;
+                    continue;
+                }
+                Err(err) => return Err(Failed(err)),
+            };
             // Take in what `pace bump` changed since the last poll.
             locked.reload(record);
             let records: Vec<Record> = locked
@@ -663,7 +682,13 @@ impl Queue<'_> {
                     return Ok((next_notice.map(|_| began.elapsed()), reading, locked));
                 }
                 Some(why) => {
-                    locked.update(record, |r| r.refreshed_ms = now)?;
+                    // The heartbeat, only as often as it is needed: each
+                    // write under the lock can stall on a busy disk.
+                    let refresh_ms =
+                        u64::try_from(self.settings.refresh().as_millis()).unwrap_or(u64::MAX);
+                    if now.saturating_sub(record.refreshed_ms) >= refresh_ms {
+                        locked.update(record, |r| r.refreshed_ms = now)?;
+                    }
                     drop(locked);
                     match next_notice {
                         None => self.announce(record.seq, &why, None),
