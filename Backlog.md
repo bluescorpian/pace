@@ -2,21 +2,18 @@
 
 Open work on pace. Design and reasons: `docs/design/README.md`.
 
-## Benchmark a batch that exhausts memory
+## Shortest-first leaves the longest job for last
 
-The README's "Does it help?" numbers (`bench/`, two runs on the desktop,
-results in `~/pace-bench/results/run-4` and `run-5`) show pace beating
-CPU contention only: started all at once, the 34-job batch peaked near
-19 GB of 31 GB and never swapped, because the jobs' peaks do not coincide
-(summing one-at-a-time peaks gave 46 GB). Memory exhaustion, the stronger
-case for pace and the one Harry asked to see, is unmeasured. Size the
-batch by what is resident together: jobs that hold memory for minutes
-(long test suites, large typechecks, typst builds, about 20 GB of disk
-each). Probe that the unrestricted mode reaches swap before the full
-runs; two runs of all four modes, desktop only. The same runs settled
-the `cpu_rule` default: `reserve` stays (no failures in either run; live
-was about 5% faster with one false failure), so decision 16's replay of
-private history is no longer needed for it.
+In the memory benchmark (`bench/`, runs 6 and 7 in
+`~/pace-bench/results` on the desktop), the batch's longest command,
+typst's `cargo test` (about 6 minutes alone), waited behind shorter
+jobs: over 13 minutes in both `live` runs and 23 minutes in run 6's
+`reserve`, then ran nearly alone at the end: in run 6's `reserve` mode it started last and the batch took 105%
+of one-at-a-time. Shortest-first minimises mean wait but not the time
+to finish a batch, where starting the longest job early is the usual
+rule. Worth weighing against decision 21 (order) with these runs as
+evidence; aging (`aging_secs`) raises a class, not a job's place within
+it, and `starvation_secs` (30 min) was not reached.
 
 ## Live check of the plugin's binary fetch
 
