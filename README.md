@@ -53,25 +53,31 @@ there's nothing to configure per project.
 
 ## Does it help?
 
-I benchmarked it on my desktop (12 cores, 32 GB) with 34 commands across
-14 worktrees of three open-source projects: vuejs/core, typst and the
-GitHub CLI. That's tests, typechecks, builds and lints, all started at
-once the way a handful of agents would. Each setup ran twice.
+I benchmarked it on my desktop (12 cores, 32 GB) with 38 commands across
+18 worktrees of four open-source projects: vuejs/core, typst, the GitHub
+CLI and React. That's tests, typechecks, builds and lints, all started at
+once the way a handful of agents would. React's test suite alone holds
+8 to 14 GB, so four of them at once run the machine out of memory. Each
+setup ran twice.
 
 | | Wall clock | Commands that failed only because of load |
 |---|---|---|
-| One at a time | 24m31s, 24m50s | none |
-| Everything at once, no pace | 105%, 102% | 7, 6 |
-| pace | 89%, 93% | none |
+| One at a time | 27m59s, 30m50s | none |
+| Everything at once, no pace | killed by the OOM killer, 136% | 6 before the kill, 10 |
+| pace | 105%, 93% | 1, none |
 
-Starting everything at once was slower than running one command at a
-time, and it broke six or seven commands per run with test timeouts that
-passed when re-run alone. pace finished the same batch sooner than
-either, with nothing failing.
+Without pace the machine filled its RAM and went 17 GB into swap. Every
+Vue and React test run failed with tests that pass alone, and in one run
+the kernel's OOM killer ended the whole batch. With pace the batch never
+ran out of memory and finished in about the time of running one command
+at a time, with at most one false failure.
 
-Memory never ran out in this batch, so this is pace handling CPU
-contention alone. The setup and how to run it yourself are in
-[bench/](bench/README.md).
+pace isn't faster than one at a time here yet: it runs the shortest
+jobs first, so the longest one (typst's six-minute test build) ends up
+running alone at the end. On an earlier batch without React, where only
+CPU was oversubscribed, pace finished in 89% and 93% of the
+one-at-a-time time while no pace took 105% and 102%. The setup and how
+to run it yourself are in [bench/](bench/README.md).
 
 ## Install
 
