@@ -103,10 +103,12 @@
         bench = pkgs.mkShell {
           packages = [
             (toolchain pkgs)
-            pkgs.nodejs_22
+            # Node 24, the LTS both Vue and React pin (.node-version,
+            # .nvmrc): two of React's stream tests fail on Node 22.
+            pkgs.nodejs_24
             pkgs.pnpm
             # React's lockfile is Yarn 1's; run it on the same Node.
-            (pkgs.yarn.override { nodejs = pkgs.nodejs_22; })
+            (pkgs.yarn.override { nodejs = pkgs.nodejs_24; })
             pkgs.go
             pkgs.git
             # typst-cli links OpenSSL.
