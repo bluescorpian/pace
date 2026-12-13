@@ -105,6 +105,8 @@
             (toolchain pkgs)
             pkgs.nodejs_22
             pkgs.pnpm
+            # React's lockfile is Yarn 1's; run it on the same Node.
+            (pkgs.yarn.override { nodejs = pkgs.nodejs_22; })
             pkgs.go
             pkgs.git
             # typst-cli links OpenSSL.

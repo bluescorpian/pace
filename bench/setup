@@ -9,13 +9,13 @@
 #   nix develop .#bench -c bench/setup [ROOT]
 #
 # ROOT defaults to ~/pace-bench. COPIES_<name> (COPIES_vue, COPIES_typst,
-# COPIES_gh) overrides a repository's number of copies. Running it again
+# COPIES_gh, COPIES_react) overrides a repository's number of copies. Running it again
 # reuses what is there and rewrites the batch.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=${1:-"$HOME/pace-bench"}
-for tool in git node pnpm cargo go pkg-config; do
+for tool in git node pnpm yarn cargo go pkg-config; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "setup: $tool not found; run this in nix develop .#bench" >&2
         exit 1
@@ -27,12 +27,13 @@ root=$(cd "$root" && pwd)
 # name, repository, commit, copies. A commit or a number of copies
 # changes the measured work: change them only between published results,
 # and say so beside them. The copies are sized so that, started all at
-# once, the jobs' memory peaks add up well past a 32 GB machine's memory
-# (bench/README.md, The batch), within the disk one typst copy's 20 GB
-# of build output allows.
+# once, react's test suites alone hold more memory than a 32 GB machine
+# has (bench/README.md, The batch), within the disk one typst copy's
+# 20 GB of build output allows.
 repos='vue https://github.com/vuejs/core c38f697f17840716c2ce6cdaba26ed7853b1c1e3 6
 typst https://github.com/typst/typst 1af45c6794f447ea298468aaf4fe651997987d3d 2
-gh https://github.com/cli/cli 402901daf95f1035868ff9b3ca73ed4e5a9c9e5c 6'
+gh https://github.com/cli/cli 402901daf95f1035868ff9b3ca73ed4e5a9c9e5c 6
+react https://github.com/facebook/react bd1b10d8245dafb4aa78bd459ea546464fd0faa0 4'
 
 # The number of copies of repository $1: COPIES_$1 if set, else $2.
 copies_of() {
@@ -61,6 +62,10 @@ install() {
     gh)
         mkdir -p "$root/cache/gh-$n"
         (cd "$dir" && GOCACHE="$root/cache/gh-$n" GOTOOLCHAIN=local go mod download)
+        ;;
+    react)
+        mkdir -p "$root/cache/react-$n"
+        (cd "$dir" && yarn install --frozen-lockfile)
         ;;
     *)
         echo "setup: no install step for $name" >&2

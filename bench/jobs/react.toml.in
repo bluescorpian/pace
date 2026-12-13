@@ -1,0 +1,14 @@
+# The jobs each worktree copy of react gets. bench/setup writes them once
+# per copy into ROOT/batch.toml, @ROOT@ replaced by ROOT and @N@ by the
+# copy's number; lines starting with # are left out. `reset` runs before
+# every mode, untimed, so each mode starts cold.
+
+# React (JavaScript): the unit test suite under Jest, which starts a
+# worker per core and holds 8 to 14 GB for the whole run. Jest's cache
+# goes under the system temp directory, shared by every checkout of the
+# user, so each copy gets a TMPDIR of its own.
+[[job]]
+cwd = "@ROOT@/react-@N@"
+command = ["yarn", "test", "--ci"]
+reset = ["sh", "-c", "rm -rf @ROOT@/cache/react-@N@ && mkdir -p @ROOT@/cache/react-@N@"]
+env = { CI = "true", TMPDIR = "@ROOT@/cache/react-@N@" }
